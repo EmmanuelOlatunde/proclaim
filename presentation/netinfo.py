@@ -357,6 +357,36 @@ def primary_url(port):
     return "http://127.0.0.1:%d/" % port
 
 
+def address_signature(options, primary):
+    """A stable value that changes only when the usable address set changes.
+
+    Deliberately ignores interface labels and notes: renaming an adapter is not
+    news to the operator. It *does* include the chosen primary URL, because the
+    default route moving from Wi-Fi to Ethernet (same two addresses, different
+    starred one) is exactly the case worth printing.
+    """
+    ips = tuple(sorted(o["ip"] for o in options if o["kind"] != "hostname"))
+    return (primary, ips)
+
+
+def format_address_block(options, primary):
+    """The address lines for the console, shared by the banner and the watcher.
+
+    One renderer means the startup banner, the packaged exe and a live
+    network-change notice can never disagree about which adapter wins. The
+    hostname fallback is omitted here: it is listed on the Connect panel with
+    its caveat, but it is not something to read out over a terminal.
+    """
+    lines = []
+    for option in options:
+        if option["kind"] == "hostname":
+            continue
+        marker = "*" if option["url"] == primary else " "
+        note = ("  <- " + option["note"]) if option["note"] else ""
+        lines.append("   %s %-28s %s%s" % (marker, option["url"], option["label"], note))
+    return lines
+
+
 # --- QR codes -------------------------------------------------------------
 
 QR_DARK = "#000000"
@@ -409,11 +439,14 @@ def network_report(request):
 
 FIREWALL_HINT = (
     "If the phone cannot connect, Windows Firewall is usually blocking Proclaim. "
-    "Allow Proclaim on Private networks only — do not disable the firewall."
+    "Allow Proclaim on Private networks only — do not disable the firewall. "
+    "If Windows calls a new Wi-Fi \"Public\", set that network to Private so this "
+    "rule applies."
 )
 # %d is filled in per request by network_report(), so the operator gets a rule
 # for the port Proclaim is actually listening on rather than the default 3000.
+# scope is explicit: an unscoped rule would apply on Public networks too.
 NETSH_COMMAND = (
     "netsh advfirewall firewall add rule name=Proclaim dir=in "
-    "action=allow protocol=TCP localport=%d"
+    "action=allow protocol=TCP localport=%d profile=private"
 )

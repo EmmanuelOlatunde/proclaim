@@ -1,19 +1,25 @@
 /* ============================================================
    Proclaim — Connect panel behaviour (laptop landing page only)
 
-   Three jobs, all local:
+   Four jobs, all local:
 
-     1. point the QR code at whichever address the operator picks,
-     2. show whether a phone controller is actually connected,
-     3. surface the Windows Firewall remedy if the phone cannot connect.
+     1. keep the address list and QR code pointing at the network the
+        laptop is on *now* (a Wi-Fi switch changes the laptop's IP but
+        never restarts the server),
+     2. point the QR code at whichever address the operator picks,
+     3. show whether a phone controller is actually connected,
+     4. surface the Windows Firewall remedy if the phone cannot connect.
 
    Presence comes from the same process-local registry the
-   RoomConsumer maintains, over a single small JSON read. There is
-   deliberately no polling loop here: this page is a setup screen, not
-   the live display, and the control page's WebSocket already carries
-   connection state. A slow, cheap heartbeat (10s) is enough to keep a
-   dot honest while an operator sets up, and it stops entirely once
-   the tab is hidden.
+   RoomConsumer maintains, over a single small JSON read. The poll is
+   deliberately slow (10s): this page is a setup screen, not the live
+   display, and the control page's WebSocket already carries connection
+   state. It stops entirely once the tab is hidden.
+
+   The address list is repainted only when /api/network reports a
+   different set, so a stable network costs one small request and no DOM
+   work. The QR <img> is cache-busted on repaint, otherwise the browser
+   would keep showing the code for the old address.
    ============================================================ */
 (function () {
   "use strict";
@@ -24,9 +30,11 @@
   var qrLabel = document.getElementById("qrLabel");
   var netDot = document.getElementById("netDot");
   var netStatusText = document.getElementById("netStatusText");
+  var netNotice = document.getElementById("netNotice");
   var list = document.getElementById("netList");
   var firewallBtn = document.getElementById("firewallBtn");
   var timer = null;
+  var lastAddressKey = null;
 
   function setStatus(connected, count) {
     if (netDot) netDot.classList.toggle("on", connected);
@@ -51,10 +59,102 @@
     });
   }
 
-  function refreshPresence() {
+  // --- Address list ------------------------------------------------------
+
+  function keyFor(primaryUrl, urls) {
+    return JSON.stringify(
+      [primaryUrl].concat(urls.map(function (option) { return option.url; }))
+    );
+  }
+
+  // What the server already rendered, in the same shape as keyFor(). Used only
+  // on the first poll so a page that is already correct does not flash.
+  function renderedKey() {
+    var links = list ? list.querySelectorAll("a.cc-addr__url") : [];
+    var urls = Array.prototype.map.call(links, function (a) {
+      return a.textContent.trim();
+    });
+    var primary = qrLabel ? qrLabel.textContent.trim() : "";
+    return JSON.stringify([primary].concat(urls));
+  }
+
+  function buildAddress(option) {
+    var li = document.createElement("li");
+    li.className = "cc-addr" + (option.likely ? " cc-addr--primary" : "");
+
+    var link = document.createElement("a");
+    link.className = "cc-addr__url";
+    link.href = option.url;
+    link.textContent = option.url;
+    li.appendChild(link);
+
+    var label = document.createElement("span");
+    label.className = "cc-addr__label";
+    label.textContent = option.label || "";
+    li.appendChild(label);
+
+    if (option.note) {
+      var note = document.createElement("span");
+      note.className = "cc-addr__note";
+      note.textContent = option.note;
+      li.appendChild(note);
+    }
+    return li;
+  }
+
+  function buildEmpty() {
+    var li = document.createElement("li");
+    li.className = "cc-addr cc-addr--warn";
+
+    var url = document.createElement("span");
+    url.className = "cc-addr__url";
+    url.textContent = "No network address found";
+    li.appendChild(url);
+
+    var label = document.createElement("span");
+    label.className = "cc-addr__label";
+    label.textContent = "Connect this laptop to Wi-Fi or a phone hotspot.";
+    li.appendChild(label);
+    return li;
+  }
+
+  function repaint(urls, primaryUrl) {
+    if (!list) return;
+    while (list.firstChild) list.removeChild(list.firstChild);
+    if (!urls.length) {
+      list.appendChild(buildEmpty());
+    } else {
+      urls.forEach(function (option) {
+        list.appendChild(buildAddress(option));
+      });
+    }
+    if (qrImage) {
+      // Same URL, new network: without &v= the browser serves the cached image.
+      qrImage.src = "/api/network/qr?index=0&v=" + Date.now();
+      qrImage.alt = "QR code: " + primaryUrl;
+    }
+    if (qrLabel) qrLabel.textContent = primaryUrl;
+    if (netNotice) netNotice.hidden = false;
+  }
+
+  function renderAddresses(data) {
+    var urls = data.urls || [];
+    var primaryUrl = data.primaryUrl || "";
+    var key = keyFor(primaryUrl, urls);
+    if (key === lastAddressKey) return;
+    var first = lastAddressKey === null;
+    lastAddressKey = key;
+    if (first && key === renderedKey()) return;
+    repaint(urls, primaryUrl);
+  }
+
+  // --- Live refresh ------------------------------------------------------
+
+  function refresh() {
     fetch("/api/network", { headers: { Accept: "application/json" } })
       .then(function (r) { return r.json(); })
       .then(function (data) {
+        renderAddresses(data);
         var rooms = data.presence || {};
         var total = 0;
         Object.keys(rooms).forEach(function (code) {
@@ -84,7 +184,7 @@
       if (index < 0 || !qrImage) return;
       ev.preventDefault();
       var url = link.textContent.trim();
-      qrImage.src = "/api/network/qr?index=" + index;
+      qrImage.src = "/api/network/qr?index=" + index + "&v=" + Date.now();
       if (qrLabel) qrLabel.textContent = url;
       window.location.href = url;
     });
@@ -101,15 +201,15 @@
   }
 
   function start() {
-    refreshPresence();
-    timer = setInterval(refreshPresence, PRESENT_INTERVAL_MS);
+    refresh();
+    timer = setInterval(refresh, PRESENT_INTERVAL_MS);
     document.addEventListener("visibilitychange", function () {
       if (document.hidden) {
         clearInterval(timer);
         timer = null;
       } else if (!timer) {
-        refreshPresence();
-        timer = setInterval(refreshPresence, PRESENT_INTERVAL_MS);
+        refresh();
+        timer = setInterval(refresh, PRESENT_INTERVAL_MS);
       }
     });
   }

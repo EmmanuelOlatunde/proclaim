@@ -2548,6 +2548,133 @@ class QrCodeTests(django.test.SimpleTestCase):
         self.assertTrue(netinfo.qr_png_bytes(long_url).startswith(b"\x89PNG"))
 
 
+class NetworkChangeTests(django.test.SimpleTestCase):
+    """The address set must be observable, stable, and re-readable.
+
+    A Wi-Fi switch changes the laptop's IP. The server is bound to 0.0.0.0 and
+    keeps running, so the only thing that has to notice is what the operator
+    reads: the terminal and the Connect panel.
+    """
+
+    def setUp(self):
+        from presentation import netinfo, netwatch
+        self.netinfo = netinfo
+        self.netwatch = netwatch
+
+    def _entry(self, ip, interface="wlan0", kind="wifi", label="Wi-Fi",
+               likely=True, route=False):
+        return {"ip": ip, "interface": interface, "kind": kind, "label": label,
+                "likely": likely, "private": True, "route": route}
+
+    def _options(self, entries, port=3000):
+        orig = self.netinfo.enumerate_addresses
+        self.netinfo.enumerate_addresses = lambda: entries
+        try:
+            return self.netinfo.connection_options(port)
+        finally:
+            self.netinfo.enumerate_addresses = orig
+
+    def test_signature_is_order_independent(self):
+        a = self.netinfo.address_signature(
+            self._options([self._entry("10.0.0.5"), self._entry("192.168.1.5")]),
+            "http://10.0.0.5:3000/",
+        )
+        b = self.netinfo.address_signature(
+            self._options([self._entry("192.168.1.5"), self._entry("10.0.0.5")]),
+            "http://10.0.0.5:3000/",
+        )
+        self.assertEqual(a, b, "interface order must not look like a change")
+
+    def test_signature_changes_when_an_address_appears(self):
+        before = self.netinfo.address_signature(
+            self._options([self._entry("10.0.0.5")]), "http://10.0.0.5:3000/")
+        after = self.netinfo.address_signature(
+            self._options([self._entry("10.0.0.5"), self._entry("192.168.43.2")]),
+            "http://10.0.0.5:3000/")
+        self.assertNotEqual(before, after)
+
+    def test_signature_changes_when_the_primary_moves(self):
+        """Same addresses, default route moved to the other adapter: worth printing."""
+        options = self._options([self._entry("10.0.0.5"), self._entry("192.168.1.5")])
+        a = self.netinfo.address_signature(options, "http://10.0.0.5:3000/")
+        b = self.netinfo.address_signature(options, "http://192.168.1.5:3000/")
+        self.assertNotEqual(a, b)
+
+    def test_hostname_entry_does_not_count_as_an_address(self):
+        options = self._options([self._entry("10.0.0.5")])
+        primary = self.netinfo.primary_url(3000)
+        with_host = options + [{
+            "ip": "laptop.local", "interface": "", "kind": "hostname",
+            "label": "laptop.local — hostname", "likely": False, "private": False,
+            "route": False, "url": "http://laptop.local:3000/", "note": "",
+        }]
+        self.assertEqual(
+            self.netinfo.address_signature(options, primary),
+            self.netinfo.address_signature(with_host, primary),
+        )
+
+    def test_address_block_stars_only_the_primary(self):
+        options = self._options([
+            self._entry("10.0.0.5", route=True),
+            self._entry("192.168.1.5", interface="eth0", kind="ethernet",
+                        label="Ethernet"),
+        ])
+        lines = self.netinfo.format_address_block(options, "http://10.0.0.5:3000/")
+        self.assertEqual(len(lines), 2)
+        self.assertTrue(lines[0].startswith("   * http://10.0.0.5:3000/"), lines[0])
+        self.assertTrue(lines[1].startswith("     http://192.168.1.5:3000/"), lines[1])
+
+    def test_address_block_omits_the_hostname_fallback(self):
+        options = self._options([self._entry("10.0.0.5")])
+        options.append({
+            "ip": "laptop.local", "kind": "hostname", "label": "laptop.local",
+            "likely": False, "url": "http://laptop.local:3000/", "note": "",
+        })
+        lines = self.netinfo.format_address_block(options, "http://10.0.0.5:3000/")
+        self.assertEqual(len(lines), 1, "hostname is for the Connect panel, not the terminal")
+
+    def test_snapshot_reads_the_machine_each_time(self):
+        orig = self.netinfo.enumerate_addresses
+        self.netinfo.enumerate_addresses = lambda: [self._entry("10.0.0.5")]
+        try:
+            first = self.netwatch.snapshot(3000)
+            self.netinfo.enumerate_addresses = lambda: [
+                self._entry("10.0.0.5"), self._entry("192.168.43.2")]
+            second = self.netwatch.snapshot(3000)
+        finally:
+            self.netinfo.enumerate_addresses = orig
+        self.assertTrue(self.netwatch.changed(first, second))
+        self.assertFalse(self.netwatch.changed(second, second))
+
+    def test_announce_names_the_address_and_says_no_restart(self):
+        options = self._options([self._entry("10.0.0.5")])
+        current = ("http://10.0.0.5:3000/",
+                   self.netinfo.address_signature(options, "http://10.0.0.5:3000/"),
+                   options)
+        buf = io.StringIO()
+        self.netwatch.announce(buf, current)
+        text = buf.getvalue()
+        self.assertIn("Network changed", text)
+        self.assertIn("http://10.0.0.5:3000/", text)
+        self.assertIn("nothing needs a restart", text)
+
+    def test_watcher_is_off_unless_asked(self):
+        import unittest.mock as mock
+        with mock.patch.dict(os.environ, {self.netwatch.ENV_FLAG: "0"}):
+            self.assertIsNone(self.netwatch.start(3000))
+
+    def test_watcher_starts_and_stops_when_enabled(self):
+        import unittest.mock as mock
+        with mock.patch.dict(os.environ, {self.netwatch.ENV_FLAG: "1"}):
+            started = self.netwatch.start(3000, interval=0.01, stream=io.StringIO())
+        self.assertIsNotNone(started)
+        thread, stop = started
+        self.assertTrue(thread.daemon)
+        stop.set()
+        thread.join(2)
+        self.assertFalse(thread.is_alive())
+
+
 class NetworkApiTests(django.test.TestCase):
     def test_network_info_shape(self):
         Room.objects.get_or_create(code=ROOM_CODE)
@@ -2565,6 +2692,34 @@ class NetworkApiTests(django.test.TestCase):
         r = self.client.get("/api/network")
         self.assertNotIn("%d", r.json()["netshCommand"])
         self.assertIn(str(r.json()["port"]), r.json()["netshCommand"])
+
+    def test_firewall_rule_is_scoped_to_private_networks(self):
+        """An unscoped rule would also open Proclaim on café/Public Wi-Fi."""
+        body = self.client.get("/api/network").json()
+        self.assertIn("profile=private", body["netshCommand"])
+        self.assertIn("Public", body["firewallHint"])
+
+    def test_report_is_recomputed_per_request(self):
+        """No caching: a Wi-Fi switch must be visible on the next poll."""
+        from presentation import netinfo
+        orig = netinfo.enumerate_addresses
+
+        def one(ip):
+            return [{"ip": ip, "interface": "wlan0", "kind": "wifi",
+                     "label": "Wi-Fi", "likely": True, "private": True,
+                     "route": False}]
+
+        try:
+            netinfo.enumerate_addresses = lambda: one("10.1.1.5")
+            first = self.client.get("/api/network").json()
+            netinfo.enumerate_addresses = lambda: one("10.2.2.6")
+            second = self.client.get("/api/network").json()
+        finally:
+            netinfo.enumerate_addresses = orig
+
+        self.assertEqual(first["primaryUrl"], "http://10.1.1.5:%d/" % first["port"])
+        self.assertEqual(second["primaryUrl"], "http://10.2.2.6:%d/" % second["port"])
+        self.assertTrue(all("10.1.1.5" not in o["url"] for o in second["urls"]))
 
     def test_urls_are_all_local_addresses(self):
         """Nothing in this payload may reference a public host."""
@@ -2815,7 +2970,8 @@ class PackagingContractTests(django.test.SimpleTestCase):
     def test_required_hidden_imports_survive(self):
         spec = self._read("Proclaim.spec")
         for name in ("churchcast.asgi", "presentation.templatetags",
-                     "presentation.templatetags.versioned_static", "daphne.cli"):
+                     "presentation.templatetags.versioned_static", "daphne.cli",
+                     "presentation.netwatch"):
             self.assertIn(f'"{name}"', spec, name)
 
     def test_autobahn_nvx_stays_excluded(self):

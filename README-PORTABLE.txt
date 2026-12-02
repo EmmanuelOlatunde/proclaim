@@ -47,6 +47,21 @@ YOUR DATA
   * Pictures you upload are stored in the media folder.
   * future hymn data will live in: data\hymns
 
+IF THE WI-FI CHANGES
+=================================================
+  You do not need to restart Proclaim when the laptop
+  joins a different Wi-Fi or hotspot. The server keeps
+  running and answers on the new address straight away.
+
+  * The console window prints a "Network changed" line
+    with the new address within a few seconds.
+  * The home page (http://127.0.0.1:3000/ on the laptop)
+    updates its address list and QR code by itself.
+  * A phone that already had the OLD address open must
+    reopen the home page or rescan the QR code. Its
+    saved bookmark still points at the old IP, which is
+    why reserving a fixed address on the router helps.
+
 FIREWALL (OPTIONAL)
 =================================================
   The first time you run Proclaim, Windows may ask whether
@@ -57,7 +72,12 @@ FIREWALL (OPTIONAL)
   Proclaim listens on TCP port 3000. To add the rule
   manually, open an Administrator command prompt and run:
 
-      netsh advfirewall firewall add rule name="Proclaim" dir=in action=allow protocol=TCP localport=3000
+      netsh advfirewall firewall add rule name="Proclaim" dir=in action=allow protocol=TCP localport=3000 profile=private
+
+  If Windows labels a new Wi-Fi as "Public", change that
+  network's profile to Private, or the rule will not
+  apply. Do NOT add the rule for all networks: Proclaim
+  would then be reachable on any Wi-Fi the laptop joins.
 
   Do NOT expose Proclaim to the public Internet. It is for
   LAN use only.

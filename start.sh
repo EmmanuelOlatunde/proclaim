@@ -36,17 +36,20 @@ echo "  Proclaim — Local Presentation Server"
 echo "============================================"
 echo ""
 
-# Detect LAN IP (no Internet required). Show every plausible address rather than
-# guessing one: a laptop with both Wi-Fi and a wired cable, or a phone hotspot on
-# a different adapter than the default route, needs the operator to pick.
-LAN_IP=""
-if command -v hostname >/dev/null 2>&1; then
-    LAN_IP=$(hostname -I 2>/dev/null | awk '{print $1}')
-fi
-[ -z "$LAN_IP" ] && LAN_IP="YOUR-LAPTOP-IP"
+# The server binds 0.0.0.0, so it keeps working when the Wi-Fi changes; this
+# only decides what to print now. The packaged build uses the same netinfo
+# code, so dev and the church PC never disagree about which address wins.
+LAN_URL="$(cd "$SCRIPT_DIR" && PYTHONPATH="$SCRIPT_DIR" "$PYTHON" -c \
+  "import sys; from presentation.netinfo import primary_url; print(primary_url(int(sys.argv[1])))" \
+  "$PORT" 2>/dev/null)"
+[ -z "$LAN_URL" ] && LAN_URL="http://YOUR-LAPTOP-IP:$PORT/"
 
-echo "  Control (phone):  http://$LAN_IP:$PORT/control"
-echo "  Display (laptop): http://$LAN_IP:$PORT/display/CHURCH1"
+# Reprint the address block in this terminal when the network changes, so a
+# Wi-Fi switch needs no restart. See presentation/netwatch.py.
+export PROCLAIM_NET_WATCH=1
+
+echo "  Control (phone):  ${LAN_URL}control"
+echo "  Display (laptop): ${LAN_URL}display/CHURCH1"
 echo ""
 echo "  Open http://127.0.0.1:$PORT/ on the laptop for a QR code your phone can"
 echo "  scan, and to see every network address this machine has."

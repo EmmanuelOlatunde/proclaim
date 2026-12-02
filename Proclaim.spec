@@ -63,6 +63,11 @@ a = Analysis(
         # pages would fail to render.
         "presentation.templatetags",
         "presentation.templatetags.versioned_static",
+        # The address watcher is imported inside PresentationConfig.ready() only
+        # when PROCLAIM_NET_WATCH=1, which is exactly the packaged-exe path.
+        # Listed explicitly so a future refactor cannot silently unbundle it and
+        # leave a Wi-Fi switch invisible in the console.
+        "presentation.netwatch",
         # Django management commands invoked BY NAME at startup (invisible to
         # PyInstaller's static analysis).
         "django.core.management.commands.migrate",

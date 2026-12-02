@@ -256,17 +256,37 @@ never be typed on another device.
 The `.local` hostname (`laptop.local`) is listed as a last resort only. mDNS resolution is
 unreliable on Windows and often disabled entirely, so it is never what the QR code points at.
 
+### When the Wi-Fi changes
+
+Proclaim binds to `0.0.0.0`, so the server never needs restarting when the laptop joins a
+different network — the same process answers on the new address immediately. What used to go
+stale was the address the operator was reading. Now:
+
+- the terminal prints a short `Network changed` block with the new address(es) within a few
+  seconds, and stays silent while the network is stable;
+- the home page re-reads `/api/network` every 10 seconds, repaints the ranked address list and
+  regenerates the QR code, and shows a "Network changed" line when it does;
+- a phone that already has the old `http://192.168.x.x:3000/control` open cannot follow the
+  change — its socket is bound to the old address. Reopen the home page or rescan the QR. A
+  bookmark is only as stable as the IP, so a router DHCP reservation (or a hotspot that always
+  hands out the same address) is the reliable fix.
+
+None of this needs a restart, a rebuild or an internet connection.
+
 ### If the phone still cannot connect
 
 Windows Firewall is the usual cause. The home page prints a ready-to-run rule for **your**
 port:
 
 ```powershell
-netsh advfirewall firewall add rule name="Proclaim" dir=in action=allow protocol=TCP localport=3000
+netsh advfirewall firewall add rule name="Proclaim" dir=in action=allow protocol=TCP localport=3000 profile=private
 ```
 
-Allow on **Private networks only**, and do not disable the firewall. See [Firewall](#firewall)
-for the Linux equivalents.
+Allow on **Private networks only**, and do not disable the firewall. If Windows classifies a
+new Wi-Fi as **Public** — common for phone hotspots and venue Wi-Fi — set that network's
+profile to Private in Settings → Network & internet → Wi-Fi → the network. An unscoped rule
+would open Proclaim on every network the laptop ever joins, including untrusted ones. See
+[Firewall](#firewall) for the Linux equivalents.
 
 ### Connection status
 
@@ -372,8 +392,11 @@ network:
 
 **Windows:**
 ```powershell
-netsh advfirewall firewall add rule name="Proclaim" dir=in action=allow protocol=TCP localport=3000
+netsh advfirewall firewall add rule name="Proclaim" dir=in action=allow protocol=TCP localport=3000 profile=private
 ```
+
+If Windows marks the network as Public, set it to Private first; otherwise the rule does not
+apply (and an unscoped rule would expose Proclaim on untrusted Wi-Fi).
 
 **Linux (ufw):**
 ```bash
@@ -396,11 +419,13 @@ Do NOT expose Proclaim to the public Internet — it is LAN-only by design.
 .venv/bin/python manage.py test presentation
 ```
 
-202 tests covering: scripture parsing (multi-word/numbered books, all translations),
+214 tests covering: scripture parsing (multi-word/numbered books, all translations),
 plain-text/ChordPro song import, the two-hymnal import, song search, safe image deletion,
 corrupt state/ref_data recovery (a bad cell degrades to defaults instead of bricking
 the room), build-stamp staleness detection (pages embed the stamp, the connect snapshot
-echoes it so a long-open tab can prompt a refresh), and the full WebSocket protocol
+echoes it so a long-open tab can prompt a refresh), live address detection across a Wi-Fi
+change (signature stability, primary switching, the console notice, and `/api/network`
+being recomputed per request rather than cached), and the full WebSocket protocol
 (present → minimal `slide_change` → `blank` →
 reconnection snapshot) via `channels.testing.WebsocketCommunicator`.
 

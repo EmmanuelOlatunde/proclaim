@@ -185,7 +185,11 @@ def print_banner(port, first_launch):
     options = None
     lan_error = None
     try:
-        from presentation.netinfo import connection_options, primary_url
+        from presentation.netinfo import (
+            connection_options,
+            format_address_block,
+            primary_url,
+        )
 
         primary = primary_url(port)
         options = connection_options(port)
@@ -198,12 +202,8 @@ def print_banner(port, first_launch):
     print("")
     if options is not None:
         print("  On this network (try these on the phone):")
-        for option in options:
-            if option["kind"] == "hostname":
-                continue
-            marker = "*" if option["url"] == primary else " "
-            note = ("  <- " + option["note"]) if option["note"] else ""
-            print(f"   {marker} {option['url']:<28} {option['label']}{note}")
+        for line in format_address_block(options, primary):
+            print(line)
         print("   * = the address shown in the QR code on the Proclaim home page.")
         print("")
     else:
@@ -228,6 +228,10 @@ def run():
     root = app_root()
     os.environ["PROCLAIM_PORTABLE_ROOT"] = str(root)
     os.environ.setdefault("DJANGO_SETTINGS_MODULE", "churchcast.settings")
+    # Let PresentationConfig.ready() start the address watcher: the server binds
+    # 0.0.0.0 and survives a Wi-Fi change, but the printed address must follow
+    # it without the operator restarting the app.
+    os.environ["PROCLAIM_NET_WATCH"] = "1"
 
     # Force autobahn onto its pure-Python implementations. Its optional "nvx"
     # native UTF-8 accelerator is excluded from the bundle (see Proclaim.spec):

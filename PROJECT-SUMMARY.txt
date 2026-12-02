@@ -1,0 +1,232 @@
+================================================================================
+PROCLAIM — PROJECT SUMMARY
+Written 13 November 2026. Updated 30 November 2026: the AI listening feature
+was archived out of the product; this file describes what remains on disk.
+================================================================================
+
+1. WHAT THIS IS
+--------------------------------------------------------------------------------
+Proclaim is a church presentation system that runs entirely on one laptop on the
+local network. It puts songs, Bible verses, announcements, images and a countdown
+on the projector or stream, and the operator drives it from a phone.
+
+It needs no internet during a service. No cloud, no accounts, no subscription.
+All data — songs, verses, images, settings — lives in a single SQLite file and a
+media folder on that laptop.
+
+It is used live, in front of a congregation, so the design rule throughout is:
+when something is uncertain, show nothing rather than something wrong.
+
+
+2. HOW IT FITS TOGETHER
+--------------------------------------------------------------------------------
+   PHONE / LAPTOP (controller)        LAPTOP (server)          PROJECTOR
+   ---------------------------        ---------------          ---------
+   opens /control                     Django + Daphne          /display/<room>
+   sends commands  ---------------->  WebSocket room  -------> vMix or browser
+   sees a live preview                 SQLite database          on the wall
+
+- The server is a Django application served by Daphne (ASGI, so WebSockets work).
+- The display page is a normal web page. vMix captures it as a Browser source,
+  so anything shown in that page appears on the projector and the stream.
+- Both the phone and the display connect to the same WebSocket "room". Messages
+  are identical on both, so a display that reconnects catches up immediately.
+- Default room code is CHURCH1. Default port is 3000.
+
+
+3. WHAT IT DOES
+--------------------------------------------------------------------------------
+Songs
+  Create, edit, delete, search. Songs are split into sections (Verse 1, Chorus,
+  Bridge...) and you step through them one at a time.
+
+Hymn library
+  About 975 hymns already imported: 650 from the Yoruba Baptist Hymnal and 325
+  from the Baptist Hymnal (plus any the church adds itself). Re-importing is
+  safe, it does not duplicate.
+
+Scripture
+  Nine translations bundled and fully offline: King James Version, World English
+  Bible, American Standard Version 1901, Young's Literal, Douay-Rheims 1899,
+  Darby, and Contemporary Bibles in Yoruba, Hausa and Igbo. Typing is flexible:
+  "John 3:16", "Genesis 1:1-5", "Psalm 23", "1 John 1:9", "Song of Solomon 2:1",
+  "Jn 3:16" all work. There is a visual picker too.
+
+Images
+  Upload, browse, search, present full screen. Deleting an image that is still in
+  use (a background, or sitting in the service queue) is refused, and the message
+  tells you exactly where it is used.
+
+Announcements
+  A title and body text, shown as a slide.
+
+Countdown
+  A timer that stays in sync by timestamp, so it sends no network traffic every
+  second.
+
+Blank
+  Instantly black the display while remembering exactly where you were.
+
+Service queue
+  Order everything for the service, reorder it, jump to any item.
+
+Style and background
+  Font, size, alignment, text shadow, and the background: solid colour, image,
+  transparent (real alpha), or chroma key for vMix.
+
+Live preview
+  The control page shows a 16:9 mini preview of what the wall will show before
+  you send it.
+
+Reconnection
+  If the Wi-Fi drops, the page reconnects and restores the current state.
+
+Network changes
+  The server binds 0.0.0.0, so joining a different Wi-Fi needs no restart. The
+  terminal prints the new address when it changes, and the home page repaints
+  its address list and QR code by itself.
+
+There is no speech recognition, no AI, no model and no microphone capture in
+this build. An earlier live-listening feature was archived, not retained; see
+the archive folder next to this repository for its code and measurements.
+
+
+4. WHERE THE CODE LIVES
+--------------------------------------------------------------------------------
+Top level
+  manage.py                  Django entry point
+  churchcast/                Django project: settings, ASGI app, URLs
+  presentation/              the whole application
+  db.sqlite3                 development database (portable build uses data/)
+  media/                     uploaded images
+  start.sh                   Linux/macOS launcher
+  build_windows.bat          one-command Windows bundle
+  verify_package.bat         self-test for the finished bundle
+  Proclaim.spec              PyInstaller recipe
+  README.md                  full documentation
+  README-PORTABLE.txt        notes shipped inside the bundle
+
+presentation/
+  models.py          database tables: Room, Song, SongSection, Announcement,
+                     ImageItem, QueueItem
+  views.py           all HTTP endpoints and the three pages
+  urls.py            the URL map
+  consumer.py        the WebSocket room: commands, state, slide changes, blank
+  routing.py         ws/room/<code>/ and ws/control/<code>/
+  scripture.py       Bible parsing, translation loading, verse lookup
+  song_import.py     plain text / ChordPro lyrics -> song sections
+  image_pipeline.py  image validation, resizing, variants, dedupe
+  netinfo.py         LAN address discovery and QR codes (all offline)
+  portable.py        portable-mode paths and first-run database setup
+  tests.py           the whole test suite
+
+  templates/presentation/
+    control.html     the operator's page (tabs: Queue, Library, Songs,
+                     Scripture, Images, Announcements, Style)
+    display.html     the wall page
+    index.html       landing page
+
+  static/presentation/js/
+    control.js       the control page
+    display.js       the wall page
+    scripture-picker.js, song-slides.js, net.js
+
+  migrations/
+    0001 initial, 0002 song fields, 0003 image variants
+
+  management/commands/
+    import_hymnals.py    loads the hymn books (idempotent)
+    backfill_images.py   generates image variants for older uploads
+
+
+5. THE DATA
+--------------------------------------------------------------------------------
+  Room          a presentation room; holds its state as JSON
+  Song          title, author, CCLI, language, hymn number, source
+  SongSection   one block of lyrics with a label and an order
+  Announcement  title + body
+  ImageItem     an uploaded image plus its generated variants (thumb/soft/strong)
+  QueueItem     one item in the service queue: song, scripture, announcement,
+                image or countdown
+
+Development: db.sqlite3 in the project folder.
+Portable:    data/proclaim.sqlite3 next to the exe, created on first run.
+
+
+6. THE INTERFACES
+--------------------------------------------------------------------------------
+Pages
+  /                       landing page
+  /control                operator page (add ?room=CODE to pick a room)
+  /display/<room>         the wall
+
+HTTP API
+  /api/rooms, /api/rooms/<code>/queue, /api/rooms/<code>/presence
+  /api/network, /api/network/qr
+  /api/songs ... (list, save, import, detail, delete)
+  /api/announcements ...
+  /api/images ... (list, upload, detail)
+  /api/scripture/translations, parse, books, index, chapter
+
+WebSocket
+  ws/room/<code>/     the display
+  ws/control/<code>/  the controller
+  Message types: state, command, slide_change, blank, style_change, error.
+
+
+7. HOW TO RUN IT
+--------------------------------------------------------------------------------
+From source (this machine, or any Linux/macOS box)
+  ./start.sh              then open http://localhost:3000/control
+  or: .venv/bin/python manage.py runserver 0.0.0.0:3000
+
+Windows, for the church
+  1. build_windows.bat   (produces dist\Proclaim\)
+  2. verify_package.bat  (self-test of the finished folder)
+  Then copy dist\Proclaim\ to the church laptop and run Proclaim.exe.
+
+Connecting the phone
+  Same Wi-Fi: open the address the app prints, or scan the QR code.
+  No venue Wi-Fi: the laptop can host a hotspot; the app lists every address
+  because a machine with Wi-Fi and a cable has more than one.
+
+
+8. TESTS
+--------------------------------------------------------------------------------
+  .venv/bin/python manage.py test presentation
+
+  214 tests, all passing as of this summary. They cover scripture parsing across
+  all translations, song and hymn import, safe image deletion, recovery from
+  corrupt saved state, the full WebSocket protocol, networking and QR logic,
+  live address detection when the Wi-Fi changes, and packaging assumptions.
+
+  Checks also run clean: manage.py check, makemigrations --check, node --check
+  on every JavaScript file.
+
+
+9. WHAT IS DONE, AND WHAT IS NOT PROVEN
+--------------------------------------------------------------------------------
+Working and verified
+  The whole presentation product: songs, hymns, scripture, images, queue,
+  announcements, countdown, blank, styles, backgrounds, live preview,
+  reconnection, the phone connection flow and the Windows bundle recipe.
+
+Not proven yet
+  - The Windows bundle has not been built or run. That needs a Windows machine.
+
+Known traps
+  - The portable build must keep every bundled asset (templates, static files,
+    scripture JSONs, fonts). verify_package.bat checks this after a build; the
+    packaging tests in tests.py fail early if the recipe loses one.
+
+
+10. THE ONE-PARAGRAPH VERSION
+--------------------------------------------------------------------------------
+Proclaim is a self-contained church presentation server that runs on one laptop
+and is driven from a phone over the local network, with no internet needed. It
+handles songs and about 975 imported hymns, nine offline Bible translations,
+images, announcements, a countdown, a service queue, blanking, styling and
+several background modes, all mirrored to a display page that vMix can capture.
+It is packaged as a single Windows folder that needs no Python, and it is backed
+by 214 passing tests.
+================================================================================
