@@ -34,6 +34,9 @@
   gap: 20px;
   align-items: start;
 }
+@media (min-width: 880px) {
+  .cc-connect__grid { grid-template-columns: 260px minmax(0, 1fr); gap: 28px; }
+}
 @media (max-width: 560px) {
   .cc-connect__grid { grid-template-columns: minmax(0, 1fr); justify-items: center; }
 }
@@ -46,6 +49,9 @@
   /* Nearest-neighbour keeps the modules crisp at any zoom, which matters
      when the operator holds the laptop at an angle to the phone camera. */
   image-rendering: pixelated;
+  /* Never wider than the card: 220px does not fit a 280px-wide phone. */
+  max-width: 100%;
+  height: auto;
 }
 .cc-connect__qrlab {
   margin-top: 8px;
@@ -133,9 +139,43 @@
 }
 .cc-connect__notice[hidden] { display: none; }
 
+/* --- Landing page layout ---
+   One column on a phone; a two-column working area on a laptop, so the setup
+   screen uses the width it has instead of a 480px phone strip. */
+.cc-index { padding: 24px 12px; }
+.cc-index__wrap { max-width: 1000px; }
+.cc-index__lower {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 16px;
+}
+.cc-index__actions { margin-top: 8px; }
+.cc-index a.cc-btn { text-decoration: none; }
+
+/* The room-code field and its button wrap instead of overflowing. */
+.cc-index__form { flex-wrap: wrap; }
+.cc-index__form .cc-input { flex: 1 1 160px; min-width: 0; }
+.cc-index__form .cc-btn { flex: 0 0 auto; white-space: nowrap; }
+
+@media (min-width: 880px) {
+  .cc-index { padding: 40px 24px; }
+  .cc-index__lower { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .cc-index__lower > .cc-card { margin-bottom: 0; height: 100%; }
+}
+
+@media (max-width: 520px) {
+  .cc-card { padding: 16px; }
+  .cc-connect__grid { gap: 16px; }
+  .cc-connect__qr img { width: 180px; height: 180px; }
+}
+
+@media (max-width: 380px) {
+  .cc-index__form .cc-btn { width: 100%; }
+}
+
 /* --- Room rows on the landing page --- */
 .cc-roomrow { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-.cc-roomrow .cc-index__room-link { flex: 1; min-width: 0; }
+.cc-roomrow .cc-index__room-link { flex: 1 1 150px; min-width: 0; }
 .cc-presence {
   font-size: 11px;
   font-weight: 600;
@@ -143,3 +183,32 @@
   white-space: nowrap;
 }
 .cc-presence--on { color: var(--success); }
+
+/* Copy affordance sits beside the row, never inside the link. */
+.cc-copy {
+  flex: 0 0 auto;
+  min-height: 36px;
+  padding: 6px 12px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text);
+  background: transparent;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  transition: background 0.12s, border-color 0.12s;
+}
+.cc-copy:hover { background: var(--elevated); }
+.cc-copy.cc-copy--done { color: var(--success); border-color: var(--success); }
+
+/* Screen-reader only: the copy confirmation is announced, not shown. */
+.cc-visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+  border: 0;
+}

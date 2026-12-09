@@ -33,6 +33,9 @@
   var netNotice = document.getElementById("netNotice");
   var list = document.getElementById("netList");
   var firewallBtn = document.getElementById("firewallBtn");
+  var controlRoom = document.getElementById("controlRoom");
+  var controlNewTab = document.getElementById("controlNewTab");
+  var copyStatus = document.getElementById("copyStatus");
   var timer = null;
   var lastAddressKey = null;
 
@@ -200,6 +203,87 @@
     };
   }
 
+  // --- Copy a display link, open control in its own tab -----------------
+
+  function announce(message) {
+    if (!copyStatus) return;
+    // Clear first: some screen readers ignore a re-set of the same string.
+    copyStatus.textContent = "";
+    window.setTimeout(function () { copyStatus.textContent = message; }, 40);
+  }
+
+  // The pre-Clipboard API path, still needed for a plain LAN address (not a
+  // secure context) and as a retry when the modern API refuses permission.
+  function legacyCopy(text) {
+    var field = document.createElement("textarea");
+    field.value = text;
+    field.setAttribute("readonly", "");
+    field.style.position = "fixed";
+    field.style.top = "-1000px";
+    field.style.opacity = "0";
+    document.body.appendChild(field);
+    field.select();
+    var ok = false;
+    try {
+      ok = document.execCommand("copy");
+    } catch (err) {
+      ok = false;
+    }
+    document.body.removeChild(field);
+    return ok;
+  }
+
+  function copyText(text) {
+    if (navigator.clipboard && window.isSecureContext) {
+      return navigator.clipboard.writeText(text).catch(function () {
+        if (!legacyCopy(text)) throw new Error("copy failed");
+      });
+    }
+    return legacyCopy(text)
+      ? Promise.resolve()
+      : Promise.reject(new Error("copy failed"));
+  }
+
+  function flashLabel(button, text) {
+    if (!button.dataset.label) button.dataset.label = button.textContent.trim();
+    button.textContent = text;
+    button.classList.add('cc-copy--done');
+    window.clearTimeout(button._copyTimer);
+    button._copyTimer = window.setTimeout(function () {
+      button.textContent = button.dataset.label;
+      button.classList.remove('cc-copy--done');
+    }, 1600);
+  }
+
+  // Delegated, so a row repainted later keeps working without rebinding.
+  function wireCopy() {
+    document.addEventListener("click", function (ev) {
+      var button = ev.target.closest ? ev.target.closest("[data-copy]") : null;
+      if (!button) return;
+      var url = button.getAttribute("data-copy");
+      if (!url) return;
+      copyText(url).then(function () {
+        flashLabel(button, "Copied");
+        announce("Copied " + url);
+      }).catch(function () {
+        flashLabel(button, "Copy failed");
+        announce("Could not copy automatically. The link is " + url);
+      });
+    });
+  }
+
+  // The new-tab link follows the room code field, so it opens what the
+  // operator typed rather than a stale default.
+  function wireControlTab() {
+    if (!controlRoom || !controlNewTab) return;
+    function sync() {
+      var code = (controlRoom.value || "").trim() || "CHURCH1";
+      controlNewTab.href = "/control?room=" + encodeURIComponent(code);
+    }
+    controlRoom.addEventListener("input", sync);
+    sync();
+  }
+
   function start() {
     refresh();
     timer = setInterval(refresh, PRESENT_INTERVAL_MS);
@@ -216,5 +300,7 @@
 
   wireAddresses();
   wireFirewall();
+  wireCopy();
+  wireControlTab();
   start();
 })();
