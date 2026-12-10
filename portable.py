@@ -198,11 +198,23 @@ def print_banner(port, first_launch):
 
     base_url = primary.rstrip("/") if primary else f"http://127.0.0.1:{port}"
 
-    print(f"  Local:   {base_url}/")
+    # Name the address in words as well as in the URLs: an operator reading the
+    # console needs the bare IP to type or dictate, and needs to know which of
+    # the lines the home-page QR actually encodes.
+    local_ip = None
+    if options:
+        for option in options:
+            if option["url"] == primary:
+                local_ip = option["ip"]
+                break
+    print(f"  Local IP:  {local_ip or base_url}")
+    print(f"  QR code:   {base_url}/")
+    print("             (the address the home-page QR encodes)")
     print("")
     if options is not None:
-        print("  On this network (try these on the phone):")
-        for line in format_address_block(options, primary):
+        print("  Every address below reaches this same Proclaim server. Use the one")
+        print("  on the network your phone is actually on:")
+        for line in format_address_block(options, primary, include_hostname=True):
             print(line)
         print("   * = the address shown in the QR code on the Proclaim home page.")
         print("")

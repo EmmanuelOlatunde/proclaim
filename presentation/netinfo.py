@@ -369,21 +369,24 @@ def address_signature(options, primary):
     return (primary, ips)
 
 
-def format_address_block(options, primary):
+def format_address_block(options, primary, include_hostname=False):
     """The address lines for the console, shared by the banner and the watcher.
 
     One renderer means the startup banner, the packaged exe and a live
     network-change notice can never disagree about which adapter wins. The
-    hostname fallback is omitted here: it is listed on the Connect panel with
-    its caveat, but it is not something to read out over a terminal.
+    hostname fallback is skipped by default: it is listed on the Connect panel
+    with its caveat, and the launch banners ask for it explicitly so the
+    terminal mirrors that panel row for row.
     """
     lines = []
-    for option in options:
-        if option["kind"] == "hostname":
-            continue
+    rows = [o for o in options if include_hostname or o["kind"] != "hostname"]
+    # Width follows the longest URL so the hostname row (usually the longest)
+    # does not shove its label out of the column the others line up in.
+    width = max((len(o["url"]) for o in rows), default=0) + 1
+    for option in rows:
         marker = "*" if option["url"] == primary else " "
         note = ("  <- " + option["note"]) if option["note"] else ""
-        lines.append("   %s %-28s %s%s" % (marker, option["url"], option["label"], note))
+        lines.append("   %s %-*s %s%s" % (marker, width, option["url"], option["label"], note))
     return lines
 
 

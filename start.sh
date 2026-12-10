@@ -48,11 +48,48 @@ LAN_URL="$(cd "$SCRIPT_DIR" && PYTHONPATH="$SCRIPT_DIR" "$PYTHON" -c \
 # Wi-Fi switch needs no restart. See presentation/netwatch.py.
 export PROCLAIM_NET_WATCH=1
 
-echo "  Control (phone):  ${LAN_URL}control"
-echo "  Display (laptop): ${LAN_URL}display/CHURCH1"
+# Print the same address block the packaged Windows build prints, so the
+# terminal and the home page never disagree about which address wins. The
+# hostname row is included here because the Connect panel shows it too, with
+# its mDNS caveat. If netinfo cannot run (a broken venv), fall back to the
+# single LAN URL rather than printing nothing.
+if ! ADDRESS_BLOCK="$(cd "$SCRIPT_DIR" && PYTHONPATH="$SCRIPT_DIR" "$PYTHON" - "$PORT" 2>/dev/null <<'PY'
+import sys
+
+from presentation.netinfo import (
+    connection_options,
+    format_address_block,
+    primary_url,
+)
+
+port = int(sys.argv[1])
+primary = primary_url(port)
+options = connection_options(port)
+local_ip = next((o["ip"] for o in options if o["url"] == primary), "127.0.0.1")
+print("  Local IP:  %s" % local_ip)
+print("  QR code:   %s" % primary)
+print("             (the address the home-page QR encodes)")
+print("")
+print("  Every address below reaches this same Proclaim server. Use the one on the")
+print("  network your phone is actually on:")
+for line in format_address_block(options, primary, include_hostname=True):
+    print(line)
+print("   * = the address shown in the QR code on the Proclaim home page.")
+PY
+)"; then
+    ADDRESS_BLOCK=""
+fi
+
+if [ -n "$ADDRESS_BLOCK" ]; then
+    echo "$ADDRESS_BLOCK"
+else
+    echo "  Local IP:  ${LAN_URL#http://}"
+    echo "  QR code:   ${LAN_URL}"
+    echo ""
+fi
 echo ""
-echo "  Open http://127.0.0.1:$PORT/ on the laptop for a QR code your phone can"
-echo "  scan, and to see every network address this machine has."
+echo "  Control (phone / laptop):  ${LAN_URL}control"
+echo "  Display (laptop / vMix):   ${LAN_URL}display/CHURCH1"
 echo ""
 echo "  Press Ctrl+C to stop."
 echo "============================================"

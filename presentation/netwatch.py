@@ -75,7 +75,7 @@ def announce(stream, current):
     stamp = time.strftime("%H:%M:%S")
     print("", file=stream)
     print("  [%s] Network changed — the phone should use:" % stamp, file=stream)
-    for line in netinfo.format_address_block(current[2], current[0]):
+    for line in netinfo.format_address_block(current[2], current[0], include_hostname=True):
         print(line, file=stream)
     print("  The server is still running; nothing needs a restart.", file=stream)
     stream.flush()

@@ -2633,6 +2633,19 @@ class NetworkChangeTests(django.test.SimpleTestCase):
         lines = self.netinfo.format_address_block(options, "http://10.0.0.5:3000/")
         self.assertEqual(len(lines), 1, "hostname is for the Connect panel, not the terminal")
 
+    def test_address_block_shows_the_hostname_when_the_banner_asks(self):
+        """The launch banner mirrors the Connect panel, hostname caveat included."""
+        orig_name = self.netinfo.hostname
+        self.netinfo.hostname = lambda: "laptop"
+        try:
+            options = self._options([self._entry("10.0.0.5")])
+        finally:
+            self.netinfo.hostname = orig_name
+        lines = self.netinfo.format_address_block(
+            options, "http://10.0.0.5:3000/", include_hostname=True)
+        self.assertEqual(len(lines), 2)
+        self.assertIn("laptop.local", lines[1])
+
     def test_snapshot_reads_the_machine_each_time(self):
         orig = self.netinfo.enumerate_addresses
         self.netinfo.enumerate_addresses = lambda: [self._entry("10.0.0.5")]
