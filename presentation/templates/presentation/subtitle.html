@@ -1,0 +1,30 @@
+{% load versioned_static %}
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Subtitles — {{ room_code }}</title>
+<link rel="stylesheet" href="{% staticver 'presentation/css/fonts.css' %}">
+<link rel="stylesheet" href="{% staticver 'presentation/css/subtitle.css' %}">
+</head>
+<body>
+<!-- Always transparent: OBS/vMix supplies the video underneath. -->
+<div class="s-stage" id="stage" data-valign="bottom" data-anim="fade" data-bg="box">
+  <div class="s-wrap" id="wrap">
+    <div class="s-box" id="box">
+      <div class="s-meta" id="meta" hidden></div>
+      <div class="s-text" id="text"></div>
+    </div>
+  </div>
+</div>
+<!-- Off-screen width probe used after fonts load to wrap lines. -->
+<div class="s-text s-probe" id="probe" aria-hidden="true"></div>
+<script>
+window.ROOM_CODE = "{{ room_code }}";
+window.HOST = "{{ host }}";
+</script>
+<script src="{% staticver 'presentation/js/subtitle-paginate.js' %}"></script>
+<script src="{% staticver 'presentation/js/subtitle.js' %}"></script>
+</body>
+</html>

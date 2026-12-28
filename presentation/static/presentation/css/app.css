@@ -872,3 +872,65 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
 .cc-up-row__status.ok { color: var(--success); }
 .cc-up-row__status.dup { color: var(--text-2); }
 .cc-up-row__status.busy { color: var(--accent); }
+
+/* ============================================================
+   Subtitles tab (transparent caption overlay controls)
+   ============================================================ */
+.cc-sub-status {
+  display: flex; align-items: center; justify-content: space-between;
+  gap: 8px; margin-bottom: 10px; font-size: 12px; font-weight: 600;
+}
+.cc-sub-status__conn {
+  display: inline-flex; align-items: center; gap: 6px; color: var(--text-2);
+  min-width: 0;
+}
+.cc-sub-status__ind {
+  color: var(--text); white-space: nowrap;
+}
+
+/* 16:9 preview: a sample camera-like frame behind an always-transparent
+   caption layer, so the operator tunes the look against something real. */
+.cc-sub-preview {
+  position: relative;
+  width: 100%;
+  aspect-ratio: 16 / 9;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  overflow: hidden;
+  background: #101820;
+}
+.cc-sub-preview__scene {
+  position: absolute; inset: 0;
+  background:
+    radial-gradient(circle at 28% 32%, rgba(255, 214, 170, 0.55), transparent 42%),
+    radial-gradient(circle at 74% 58%, rgba(91, 140, 255, 0.45), transparent 46%),
+    linear-gradient(135deg, #1b2a36 0%, #2c4352 45%, #131c26 100%);
+}
+.cc-sub-preview__stage {
+  position: absolute; inset: 0;
+  display: flex; flex-direction: column; align-items: center;
+  box-sizing: border-box;
+  pointer-events: none;
+}
+.cc-sub-preview__wrap { box-sizing: border-box; max-width: 100%; }
+.cc-sub-preview__box { box-sizing: border-box; }
+.cc-sub-preview__meta[hidden] { display: none; }
+.cc-sub-preview__text { white-space: pre; }
+.cc-sub-preview__probe {
+  position: absolute; left: -99999px; top: 0; visibility: hidden;
+  pointer-events: none; white-space: pre; width: auto;
+}
+.cc-sub-preview__tag {
+  position: absolute; left: 8px; top: 8px;
+  font-size: 10px; font-weight: 600; letter-spacing: 0.04em;
+  text-transform: uppercase; color: rgba(255, 255, 255, 0.7);
+  background: rgba(0, 0, 0, 0.35); padding: 3px 7px; border-radius: 5px;
+}
+
+.cc-sub-steprow { display: flex; align-items: center; gap: 8px; }
+.cc-sub-steprow .cc-size-slider { min-width: 0; }
+.cc-sub-step {
+  min-width: 44px; min-height: 44px; padding: 0;
+  font-size: 20px; font-weight: 700; line-height: 1;
+  flex-shrink: 0;
+}

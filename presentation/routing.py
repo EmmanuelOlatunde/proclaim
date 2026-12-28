@@ -16,4 +16,7 @@ from . import consumer
 websocket_urlpatterns = [
     path("ws/room/<str:room_code>/", consumer.RoomConsumer.as_asgi(role="display")),
     path("ws/control/<str:room_code>/", consumer.RoomConsumer.as_asgi(role="control")),
+    # The subtitle overlay is its own client role and its own feed, so normal
+    # displays never see subtitle messages and vice versa.
+    path("ws/subtitle/<str:room_code>/", consumer.RoomConsumer.as_asgi(role="subtitle")),
 ]

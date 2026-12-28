@@ -97,19 +97,62 @@
           state = msg.state;
           checkBuild(msg);
           renderAll();
+          if (activeTab === "subtitles") {
+            // Do not clobber an in-flight slider/colour edit (or cancel its
+            // debounced send) when an unrelated snapshot arrives.
+            if (subPending) onSubtitleStateChanged();
+            else renderSubtitles();
+          }
         } else if (msg.type === "slide_change") {
           if (!state) { send({ type: "get_state" }); return; }
           state.slideIndex = msg.slideIndex;
           state.slideCount = msg.slideCount;
+          // New slide/verse: caption page resets until the overlay measures.
+          state.subtitlePage = 0;
+          state.subtitlePageCount = 1;
+          state.subtitleHidden = false;
           renderAll();
+          onSubtitleStateChanged();
         } else if (msg.type === "blank") {
           if (!state) return;
           state.blank = msg.blank;
           renderAll();
+          onSubtitleStateChanged();
         } else if (msg.type === "style_change") {
           if (!state) return;
           state.styles = msg.styles;
           renderAll();
+        } else if (msg.type === "subtitle_presence") {
+          if (!state) return;
+          state.subtitleConnected = !!msg.connected;
+          if (typeof msg.count === "number") state.subtitleCount = msg.count;
+          renderNavState();
+          onSubtitleStateChanged();
+        } else if (msg.type === "subtitle_page") {
+          if (!state) return;
+          state.subtitlePage = msg.page || 0;
+          state.subtitlePageCount = msg.pageCount || 1;
+          renderNavState();
+          onSubtitleStateChanged();
+        } else if (msg.type === "subtitle_hidden") {
+          if (!state) return;
+          state.subtitleHidden = !!msg.hidden;
+          renderNavState();
+          onSubtitleStateChanged();
+        } else if (msg.type === "subtitle_style_change") {
+          if (!state) return;
+          state.subtitle = msg.subtitle;
+          if (typeof msg.page === "number") state.subtitlePage = msg.page;
+          if (typeof msg.pageCount === "number") state.subtitlePageCount = msg.pageCount;
+          if (activeTab === "subtitles") {
+            if (!subPending) {
+              subDraft = cloneSubtitle(stateSubtitle());
+              paintSubtitleControls();
+            }
+            paintSubtitlePreview();
+            paintSubtitleIndicator();
+          }
+          renderNavState();
         } else if (msg.type === "error") {
           showToast(msg.message || "Something went wrong.");
         }
@@ -579,14 +622,22 @@
       blankBtn.textContent = "BLANK";
     }
     // Slide controls are within-item only; items without slides (image,
-    // announcement, countdown) get both sides disabled.
+    // announcement, countdown) get both sides disabled. When a subtitle
+    // overlay is connected and showing captions, Prev/Next also walk the
+    // caption pages inside the current slide first (the server owns the
+    // stepping rules; this only reflects them).
     var hasSlides = !!(state.content && state.content.slides && state.content.slides.length);
     var idx = state.slideIndex || 0;
     var count = state.slideCount || (hasSlides ? state.content.slides.length : 0);
-    setDim(prevBtn, !(hasSlides && idx > 0));
-    setDim(nextBtn, !(hasSlides && count > 1 && idx < count - 1));
+    var subActive = subtitleSteppingActive();
+    var subPage = state.subtitlePage || 0;
+    var subCount = state.subtitlePageCount || 1;
+    var subCanPrev = subActive && subPage > 0;
+    var subCanNext = subActive && subCount > 1 && subPage < subCount - 1;
+    setDim(prevBtn, !(subCanPrev || (hasSlides && idx > 0)));
+    setDim(nextBtn, !(subCanNext || (hasSlides && count > 1 && idx < count - 1)));
     var hint = el("navHint");
-    if (hint) hint.hidden = !(hasSlides && count > 1 && idx >= count - 1);
+    if (hint) hint.hidden = !(hasSlides && count > 1 && idx >= count - 1 && !subCanNext);
   }
 
   // --- Queue UI (highlight + dock position) ---
@@ -716,6 +767,7 @@
       case "images": renderImages(); break;
       case "announcements": renderAnnouncements(); break;
       case "style": renderStyle(); break;
+      case "subtitles": renderSubtitles(); break;
     }
   }
 
@@ -2240,6 +2292,528 @@
         body: el("aBody").value,
       }).then(function () { closeModal(); switchTab("announcements"); });
     };
+  }
+
+  // ============================================================
+  // Subtitles tab — transparent caption overlay for OBS/vMix
+  // ============================================================
+  // Settings live under state.subtitle, separate from style. Every control
+  // applies live (debounced) and saves automatically; there is no Save button.
+  var subDraft = null;
+  var subPending = false;
+  var subSendTimer = null;
+  var SUB_DEFAULTS = {
+    font: "noto-sans", size: 64, align: "center", vAlign: "bottom",
+    widthPct: 90, marginX: 60, marginBottom: 60, maxLines: 2,
+    textColor: "#ffffff",
+    outline: { enabled: true, color: "#000000", width: 3 },
+    shadow: { enabled: true },
+    showReference: true, showTitle: true,
+    background: { mode: "box", color: "#000000", opacity: 0.65 },
+    animation: { type: "fade", speedMs: 300 }
+  };
+  var SUB_TEXT_SWATCHES = ["#FFFFFF", "#FFF7E6", "#FFE86A", "#A8D4FF", "#000000"];
+  var SUB_OUTLINE_SWATCHES = ["#000000", "#FFFFFF", "#0B0F14", "#1E2A38"];
+  var SUB_BG_SWATCHES = ["#000000", "#05070A", "#0B0F14", "#FFFFFF", "#1E2A38"];
+
+  function cloneSubtitle(o) { return JSON.parse(JSON.stringify(o)); }
+
+  function normalizeSubtitle(raw) {
+    var out = cloneSubtitle(SUB_DEFAULTS);
+    if (!raw || typeof raw !== "object") return out;
+    var simple = ["font", "align", "vAlign", "textColor"];
+    simple.forEach(function (k) { if (typeof raw[k] === "string") out[k] = raw[k]; });
+    ["size", "widthPct", "marginX", "marginBottom", "maxLines"].forEach(function (k) {
+      if (typeof raw[k] === "number" && isFinite(raw[k])) out[k] = raw[k];
+    });
+    ["showReference", "showTitle"].forEach(function (k) {
+      if (typeof raw[k] === "boolean") out[k] = raw[k];
+    });
+    if (raw.outline && typeof raw.outline === "object") {
+      if (typeof raw.outline.enabled === "boolean") out.outline.enabled = raw.outline.enabled;
+      if (typeof raw.outline.color === "string") out.outline.color = raw.outline.color;
+      if (typeof raw.outline.width === "number") out.outline.width = raw.outline.width;
+    }
+    if (raw.shadow && typeof raw.shadow === "object" &&
+        typeof raw.shadow.enabled === "boolean") {
+      out.shadow.enabled = raw.shadow.enabled;
+    }
+    if (raw.background && typeof raw.background === "object") {
+      if (typeof raw.background.mode === "string") out.background.mode = raw.background.mode;
+      if (typeof raw.background.color === "string") out.background.color = raw.background.color;
+      if (typeof raw.background.opacity === "number") out.background.opacity = raw.background.opacity;
+    }
+    if (raw.animation && typeof raw.animation === "object") {
+      if (typeof raw.animation.type === "string") out.animation.type = raw.animation.type;
+      if (typeof raw.animation.speedMs === "number") out.animation.speedMs = raw.animation.speedMs;
+    }
+    return out;
+  }
+
+  function stateSubtitle() {
+    return normalizeSubtitle(state && state.subtitle);
+  }
+
+  function subtitleHasSource() {
+    if (!state) return false;
+    var ct = state.contentType;
+    if (ct !== "song" && ct !== "scripture") return false;
+    var c = state.content || {};
+    var slides = c.slides || [];
+    var idx = state.slideIndex || 0;
+    var slide = slides[idx] || slides[0];
+    return !!(slide && (slide.text || "").trim());
+  }
+
+  function subtitleSteppingActive() {
+    return !!(state && state.subtitleConnected && !state.blank &&
+      !state.subtitleHidden && subtitleHasSource());
+  }
+
+  function subtitleSample() {
+    if (state && subtitleHasSource()) {
+      var c = state.content || {};
+      var slides = c.slides || [];
+      var idx = state.slideIndex || 0;
+      var slide = slides[idx] || slides[0] || {};
+      if (state.contentType === "scripture") {
+        return {
+          text: slide.text || "",
+          source: "scripture",
+          meta: { reference: slide.reference || c.reference || "" }
+        };
+      }
+      return {
+        text: slide.text || "",
+        source: "song",
+        meta: { title: c.title || "" }
+      };
+    }
+    return {
+      text: "For God so loved the world, that he gave his only begotten Son, that whosoever believeth in him should not perish, but have everlasting life.",
+      source: "scripture",
+      meta: { reference: "John 3:16" }
+    };
+  }
+
+  function subRgba(hex, alpha) {
+    var h = /^#[0-9a-f]{6}$/i.test(hex || "") ? hex : "#000000";
+    return "rgba(" + parseInt(h.slice(1, 3), 16) + ", " + parseInt(h.slice(3, 5), 16) +
+      ", " + parseInt(h.slice(5, 7), 16) + ", " + Math.max(0, Math.min(1, alpha == null ? 1 : alpha)) + ")";
+  }
+
+  function subShadowFor(st, scale) {
+    var parts = [];
+    if (st.outline && st.outline.enabled && st.outline.width > 0) {
+      var w = Math.max(0.4, st.outline.width * scale);
+      var color = st.outline.color || "#000000";
+      for (var i = 0; i < 8; i++) {
+        var a = (Math.PI * 2 * i) / 8;
+        parts.push((Math.cos(a) * w).toFixed(2) + "px " + (Math.sin(a) * w).toFixed(2) + "px 0 " + color);
+      }
+    }
+    if (st.shadow && st.shadow.enabled) {
+      parts.push("0 " + (4 * scale).toFixed(2) + "px " + (12 * scale).toFixed(2) + "px rgba(0,0,0,0.75)");
+    }
+    return parts.length ? parts.join(", ") : "none";
+  }
+
+  function onSubtitleStateChanged() {
+    if (activeTab !== "subtitles") return;
+    paintSubtitleIndicator();
+    paintSubtitlePreview();
+  }
+
+  function scheduleSubtitleSend() {
+    subPending = true;
+    if (subSendTimer) clearTimeout(subSendTimer);
+    subSendTimer = setTimeout(function () {
+      subSendTimer = null;
+      subPending = false;
+      cmd("set_subtitle", { subtitle: cloneSubtitle(subDraft) });
+    }, 120);
+  }
+
+  function subEdited() {
+    state.subtitle = cloneSubtitle(subDraft);
+    paintSubtitleControls();
+    paintSubtitlePreview();
+    paintSubtitleIndicator();
+    renderNavState();
+    scheduleSubtitleSend();
+  }
+
+  function subtitleColorRow(id, customId, label, swatches, current) {
+    var hex = (current || "#FFFFFF").toLowerCase();
+    var sw = swatches.map(function (c) {
+      return '<button type="button" class="cc-color-swatch' + (hex === c.toLowerCase() ? " active" : "") +
+        '" data-subcolor="' + c + '" style="background:' + c + '" title="' + c + '"></button>';
+    }).join("");
+    return '<div class="cc-field"><label>' + label + '</label>' +
+      '<div class="cc-color-row" id="' + id + '">' + sw +
+      '<label class="cc-custom-color"><input type="color" id="' + customId + '" value="' + hex +
+      '"><span>Custom</span></label></div></div>';
+  }
+
+  function segButtons(attr, pairs, current) {
+    return pairs.map(function (p) {
+      return '<button type="button" class="cc-btn' + (String(current) === String(p[0]) ? " active" : "") +
+        '" data-' + attr + '="' + p[0] + '">' + p[1] + "</button>";
+    }).join("");
+  }
+
+  function subSlider(id, label, min, max, step, value, valId, valText) {
+    return '<div class="cc-field"><label>' + label + '</label>' +
+      '<div class="cc-size-row"><input type="range" class="cc-size-slider" id="' + id +
+      '" min="' + min + '" max="' + max + '" step="' + step + '" value="' + value + '">' +
+      '<span class="cc-size-pct" id="' + valId + '">' + valText + "</span></div></div>";
+  }
+
+  function renderSubtitles() {
+    var st = stateSubtitle();
+    subDraft = cloneSubtitle(st);
+
+    var fontOptions = Object.keys(FONT_NAMES).map(function (key) {
+      var fam = FONTS[key];
+      var style = (fam && key !== "default" && key !== "sans" && key !== "serif")
+        ? ' style="font-family:' + (fam.match(/^"([^"]+)"/) || [])[1] + '"'
+        : "";
+      return '<option value="' + key + '"' + style + (st.font === key ? " selected" : "") + ">" +
+        FONT_NAMES[key] + "</option>";
+    }).join("");
+
+    var html =
+      '<div class="cc-sub-status">' +
+        '<span class="cc-sub-status__conn" id="subConn"><span class="cc-dot" id="subDot"></span><span id="subConnText">Overlay not connected</span></span>' +
+        '<span class="cc-sub-status__ind" id="subIndicator">Caption 1 of 1</span>' +
+      "</div>" +
+      '<div class="cc-field"><div class="cc-sub-preview" id="subPreview">' +
+        '<div class="cc-sub-preview__scene" aria-hidden="true"></div>' +
+        '<div class="cc-sub-preview__stage" id="subPvStage" data-valign="bottom" data-bg="box">' +
+          '<div class="cc-sub-preview__wrap" id="subPvWrap">' +
+            '<div class="cc-sub-preview__box" id="subPvBox">' +
+              '<div class="cc-sub-preview__meta" id="subPvMeta" hidden></div>' +
+              '<div class="cc-sub-preview__text" id="subPvText"></div>' +
+            "</div>" +
+          "</div>" +
+        "</div>" +
+        '<div class="cc-sub-preview__probe" id="subPvProbe" aria-hidden="true"></div>' +
+        '<div class="cc-sub-preview__tag">Preview over sample video</div>' +
+      "</div></div>" +
+      '<div class="cc-warn" id="subOfflineWarn" style="display:none">' +
+        "No subtitle overlay connected. Open /display/subtitle?room=" + esc(ROOM_CODE) +
+        " as a Browser source in OBS or vMix (transparent background).</div>" +
+      '<button type="button" class="cc-btn cc-btn--danger cc-btn--block" id="subHideBtn">Hide caption</button>' +
+      '<div class="cc-field" style="margin-top:14px"><label>Font</label>' +
+        '<select class="cc-input" id="subFont">' + fontOptions + "</select></div>" +
+      '<div class="cc-field"><label>Text size</label>' +
+        '<div class="cc-sub-steprow">' +
+          '<button type="button" class="cc-btn cc-sub-step" id="subSizeMinus" aria-label="Smaller text">−</button>' +
+          '<input type="range" class="cc-size-slider" id="subSizeSlider" min="24" max="160" step="2" value="' + st.size + '">' +
+          '<button type="button" class="cc-btn cc-sub-step" id="subSizePlus" aria-label="Larger text">+</button>' +
+          '<span class="cc-size-pct" id="subSizeVal">' + st.size + "</span>" +
+        "</div></div>" +
+      '<div class="cc-field"><label>Horizontal alignment</label><div class="cc-size-seg" id="subAlign">' +
+        segButtons("subalign", [["left", "Left"], ["center", "Center"], ["right", "Right"]], st.align) +
+      "</div></div>" +
+      '<div class="cc-field"><label>Vertical position</label><div class="cc-size-seg" id="subVAlign">' +
+        segButtons("subvalign", [["top", "Top"], ["middle", "Middle"], ["bottom", "Bottom"]], st.vAlign) +
+      "</div></div>" +
+      subSlider("subWidth", "Width", 30, 100, 1, st.widthPct, "subWidthVal", st.widthPct + "%") +
+      subSlider("subMarginX", "Side margin", 0, 480, 4, st.marginX, "subMarginXVal", st.marginX + " px") +
+      subSlider("subMarginBottom", "Bottom margin", 0, 400, 4, st.marginBottom, "subMarginBottomVal", st.marginBottom + " px") +
+      subSlider("subMaxLines", "Max lines per caption", 1, 6, 1, st.maxLines, "subMaxLinesVal", st.maxLines) +
+      subtitleColorRow("subTxt", "subTxtCustom", "Text colour", SUB_TEXT_SWATCHES, st.textColor) +
+      '<div class="cc-field"><label>Text outline</label><div class="cc-size-seg" id="subOutline">' +
+        segButtons("suboutline", [["1", "On"], ["0", "Off"]], st.outline.enabled ? "1" : "0") +
+      "</div></div>" +
+      subtitleColorRow("subOutlineColors", "subOutlineCustom", "Outline colour", SUB_OUTLINE_SWATCHES, st.outline.color) +
+      subSlider("subOutlineWidth", "Outline width", 0, 12, 0.5, st.outline.width, "subOutlineWidthVal", st.outline.width + " px") +
+      '<div class="cc-field"><label>Text shadow</label><div class="cc-size-seg" id="subShadow">' +
+        segButtons("subshadow", [["1", "On"], ["0", "Off"]], st.shadow.enabled ? "1" : "0") +
+      "</div></div>" +
+      '<div class="cc-field"><label>Show Bible reference (scripture)</label><div class="cc-size-seg" id="subShowRef">' +
+        segButtons("subshowref", [["1", "Show"], ["0", "Hide"]], st.showReference ? "1" : "0") +
+      "</div></div>" +
+      '<div class="cc-field"><label>Show song title (songs)</label><div class="cc-size-seg" id="subShowTitle">' +
+        segButtons("subshowtitle", [["1", "Show"], ["0", "Hide"]], st.showTitle ? "1" : "0") +
+      "</div></div>" +
+      '<div class="cc-field"><label>Text background</label><div class="cc-size-seg" id="subBgMode">' +
+        segButtons("subbgmode", [["none", "None"], ["box", "Box"], ["bar", "Full bar"]], st.background.mode) +
+      "</div></div>" +
+      subtitleColorRow("subBgColors", "subBgCustom", "Background colour", SUB_BG_SWATCHES, st.background.color) +
+      subSlider("subBgOpacity", "Background opacity", 0, 100, 1, Math.round(st.background.opacity * 100),
+        "subBgOpacityVal", Math.round(st.background.opacity * 100) + "%") +
+      '<div class="cc-field"><label>Animation</label><div class="cc-size-seg" id="subAnim">' +
+        segButtons("subanim", [["none", "None"], ["fade", "Fade"], ["slideUp", "Slide up"]], st.animation.type) +
+      "</div></div>" +
+      subSlider("subSpeed", "Animation speed", 100, 1200, 50, st.animation.speedMs, "subSpeedVal", st.animation.speedMs + " ms") +
+      '<div class="cc-empty">Changes apply live and save automatically.</div>';
+    paintPanel(html);
+
+    // Neutralise any stale edit timer from a previous build of this panel.
+    subPending = false;
+    if (subSendTimer) { clearTimeout(subSendTimer); subSendTimer = null; }
+
+    function wireSeg(id, attr, apply) {
+      el(id).querySelectorAll("[" + attr + "]").forEach(function (b) {
+        b.onclick = function () {
+          apply(b.getAttribute(attr));
+          subEdited();
+        };
+      });
+    }
+
+    function wireColorRow(id, customId, apply) {
+      el(id).querySelectorAll("[data-subcolor]").forEach(function (b) {
+        b.onclick = function () {
+          apply(b.getAttribute("data-subcolor").toLowerCase());
+          subEdited();
+        };
+      });
+      el(customId).oninput = function () {
+        apply(el(customId).value.toLowerCase());
+        subEdited();
+      };
+    }
+
+    el("subFont").onchange = function () { subDraft.font = el("subFont").value; subEdited(); };
+    el("subSizeSlider").oninput = function () {
+      subDraft.size = parseInt(el("subSizeSlider").value, 10);
+      subEdited();
+    };
+    el("subSizeMinus").onclick = function () {
+      subDraft.size = Math.max(24, (subDraft.size || 24) - 2);
+      subEdited();
+    };
+    el("subSizePlus").onclick = function () {
+      subDraft.size = Math.min(160, (subDraft.size || 24) + 2);
+      subEdited();
+    };
+    wireSeg("subAlign", "data-subalign", function (v) { subDraft.align = v; });
+    wireSeg("subVAlign", "data-subvalign", function (v) { subDraft.vAlign = v; });
+
+    el("subWidth").oninput = function () { subDraft.widthPct = parseInt(el("subWidth").value, 10); subEdited(); };
+    el("subMarginX").oninput = function () { subDraft.marginX = parseInt(el("subMarginX").value, 10); subEdited(); };
+    el("subMarginBottom").oninput = function () { subDraft.marginBottom = parseInt(el("subMarginBottom").value, 10); subEdited(); };
+    el("subMaxLines").oninput = function () { subDraft.maxLines = parseInt(el("subMaxLines").value, 10); subEdited(); };
+
+    wireColorRow("subTxt", "subTxtCustom", function (v) { subDraft.textColor = v; });
+    wireSeg("subOutline", "data-suboutline", function (v) { subDraft.outline.enabled = v === "1"; });
+    wireColorRow("subOutlineColors", "subOutlineCustom", function (v) { subDraft.outline.color = v; });
+    el("subOutlineWidth").oninput = function () {
+      subDraft.outline.width = parseFloat(el("subOutlineWidth").value);
+      subEdited();
+    };
+    wireSeg("subShadow", "data-subshadow", function (v) { subDraft.shadow.enabled = v === "1"; });
+    wireSeg("subShowRef", "data-subshowref", function (v) { subDraft.showReference = v === "1"; });
+    wireSeg("subShowTitle", "data-subshowtitle", function (v) { subDraft.showTitle = v === "1"; });
+    wireSeg("subBgMode", "data-subbgmode", function (v) { subDraft.background.mode = v; });
+    wireColorRow("subBgColors", "subBgCustom", function (v) { subDraft.background.color = v; });
+    el("subBgOpacity").oninput = function () {
+      subDraft.background.opacity = parseInt(el("subBgOpacity").value, 10) / 100;
+      subEdited();
+    };
+    wireSeg("subAnim", "data-subanim", function (v) { subDraft.animation.type = v; });
+    el("subSpeed").oninput = function () {
+      subDraft.animation.speedMs = parseInt(el("subSpeed").value, 10);
+      subEdited();
+    };
+
+    el("subHideBtn").onclick = function () {
+      var next = !(state && state.subtitleHidden);
+      cmd("hide_subtitle", { hidden: next });
+    };
+
+    paintSubtitleControls();
+    paintSubtitlePreview();
+    paintSubtitleIndicator();
+  }
+
+  function setSubText(id, text) {
+    var node = el(id);
+    if (node) node.textContent = text;
+  }
+
+  function paintSubtitleControls() {
+    if (activeTab !== "subtitles" || !el("subFont")) return;
+    var st = subDraft || stateSubtitle();
+    function setVal(id, value) {
+      var n = el(id);
+      if (n && String(n.value) !== String(value)) n.value = value;
+    }
+    setVal("subFont", st.font);
+    setVal("subSizeSlider", st.size);
+    setSubText("subSizeVal", String(st.size));
+    setVal("subWidth", st.widthPct);
+    setSubText("subWidthVal", st.widthPct + "%");
+    setVal("subMarginX", st.marginX);
+    setSubText("subMarginXVal", st.marginX + " px");
+    setVal("subMarginBottom", st.marginBottom);
+    setSubText("subMarginBottomVal", st.marginBottom + " px");
+    setVal("subMaxLines", st.maxLines);
+    setSubText("subMaxLinesVal", String(st.maxLines));
+    setVal("subTxtCustom", st.textColor);
+    setVal("subOutlineCustom", st.outline.color);
+    setVal("subOutlineWidth", st.outline.width);
+    setSubText("subOutlineWidthVal", st.outline.width + " px");
+    setVal("subBgCustom", st.background.color);
+    setVal("subBgOpacity", Math.round(st.background.opacity * 100));
+    setSubText("subBgOpacityVal", Math.round(st.background.opacity * 100) + "%");
+    setVal("subSpeed", st.animation.speedMs);
+    setSubText("subSpeedVal", st.animation.speedMs + " ms");
+
+    function paintSeg(id, attr, current) {
+      var node = el(id);
+      if (!node) return;
+      node.querySelectorAll("[" + attr + "]").forEach(function (b) {
+        b.classList.toggle("active", b.getAttribute(attr) === String(current));
+      });
+    }
+    paintSeg("subAlign", "data-subalign", st.align);
+    paintSeg("subVAlign", "data-subvalign", st.vAlign);
+    paintSeg("subOutline", "data-suboutline", st.outline.enabled ? "1" : "0");
+    paintSeg("subShadow", "data-subshadow", st.shadow.enabled ? "1" : "0");
+    paintSeg("subShowRef", "data-subshowref", st.showReference ? "1" : "0");
+    paintSeg("subShowTitle", "data-subshowtitle", st.showTitle ? "1" : "0");
+    paintSeg("subBgMode", "data-subbgmode", st.background.mode);
+    paintSeg("subAnim", "data-subanim", st.animation.type);
+
+    [["subTxt", st.textColor], ["subOutlineColors", st.outline.color], ["subBgColors", st.background.color]]
+      .forEach(function (pair) {
+        var node = el(pair[0]);
+        if (!node) return;
+        node.querySelectorAll("[data-subcolor]").forEach(function (b) {
+          b.classList.toggle("active", b.getAttribute("data-subcolor").toLowerCase() === pair[1].toLowerCase());
+        });
+      });
+  }
+
+  function paintSubtitleIndicator() {
+    if (activeTab !== "subtitles" || !el("subIndicator")) return;
+    var connected = !!(state && state.subtitleConnected);
+    var dot = el("subDot");
+    if (dot) dot.classList.toggle("on", connected);
+    setSubText("subConnText", connected ? "Overlay connected" : "Overlay not connected");
+    var warn = el("subOfflineWarn");
+    if (warn) warn.style.display = connected ? "none" : "";
+    var hideBtn = el("subHideBtn");
+    var hidden = !!(state && state.subtitleHidden);
+    if (hideBtn) hideBtn.textContent = hidden ? "Show caption" : "Hide caption";
+    var ind = el("subIndicator");
+    if (ind) {
+      if (hidden) {
+        ind.textContent = "Caption hidden";
+      } else if (!subtitleHasSource()) {
+        ind.textContent = "No caption on this slide";
+      } else {
+        var page = (state && state.subtitlePage) || 0;
+        var count = Math.max(1, (state && state.subtitlePageCount) || 1);
+        ind.textContent = "Caption " + (page + 1) + " of " + count;
+      }
+    }
+  }
+
+  function paintSubtitlePreview() {
+    if (activeTab !== "subtitles" || !el("subPreview")) return;
+    var pv = el("subPreview");
+    var stage = el("subPvStage"), wrap = el("subPvWrap"), box = el("subPvBox");
+    var metaEl = el("subPvMeta"), textEl = el("subPvText"), probe = el("subPvProbe");
+    if (!stage || !wrap || !box || !textEl) return;
+    var st = cloneSubtitle(subDraft || stateSubtitle());
+    var sample = subtitleSample();
+
+    var w = pv.clientWidth || 320;
+    var h = pv.clientHeight || Math.round(w * 9 / 16);
+    var scale = Math.min(w / 1920, h / 1080);
+    if (!(scale > 0)) scale = w / 1920 || 0.18;
+    var fam = FONTS[st.font] || FONTS.default;
+    var shadow = subShadowFor(st, scale);
+
+    stage.style.display = "flex";
+    stage.style.flexDirection = "column";
+    stage.style.alignItems = "center";
+    stage.style.justifyContent = st.vAlign === "top" ? "flex-start" :
+      (st.vAlign === "middle" ? "center" : "flex-end");
+    stage.style.paddingBottom = st.vAlign === "bottom" ? (st.marginBottom * scale) + "px" : "0px";
+
+    var maxW = Math.max(0, w - 2 * st.marginX * scale);
+    var wrapW = Math.max(1, Math.min(w * (st.widthPct / 100), maxW));
+    wrap.style.width = wrapW + "px";
+    wrap.style.textAlign = st.align;
+
+    var mode = st.background.mode;
+    var padV = (mode === "bar" ? 12 : (mode === "box" ? 10 : 0)) * scale;
+    var padH = (mode === "box" || mode === "bar") ? 24 * scale : 0;
+    var bg = mode === "none" ? "transparent" : subRgba(st.background.color, st.background.opacity);
+
+    box.style.display = mode === "box" ? "inline-block" : "block";
+    box.style.width = mode === "box" ? "auto" : "100%";
+    box.style.maxWidth = "100%";
+    box.style.boxSizing = "border-box";
+    box.style.padding = padV + "px " + padH + "px";
+    box.style.background = bg;
+    box.style.borderRadius = (mode === "box" ? 10 * scale : 0) + "px";
+    box.style.textAlign = st.align;
+    box.style.color = st.textColor;
+
+    var metaText = "";
+    if (sample.source === "scripture" && st.showReference) metaText = sample.meta.reference || "";
+    else if (sample.source === "song" && st.showTitle) metaText = sample.meta.title || "";
+    if (metaText) {
+      metaEl.textContent = metaText;
+      metaEl.hidden = false;
+    } else {
+      metaEl.textContent = "";
+      metaEl.hidden = true;
+    }
+    metaEl.style.fontFamily = fam;
+    metaEl.style.fontSize = (st.size * scale * 0.42) + "px";
+    metaEl.style.fontWeight = "700";
+    metaEl.style.lineHeight = "1.2";
+    metaEl.style.letterSpacing = "0.06em";
+    metaEl.style.textTransform = "uppercase";
+    metaEl.style.marginBottom = (6 * scale) + "px";
+    metaEl.style.color = st.textColor;
+    metaEl.style.textShadow = shadow;
+
+    var fontSize = st.size * scale;
+    [textEl, probe].forEach(function (node) {
+      node.style.fontFamily = fam;
+      node.style.fontSize = fontSize + "px";
+      node.style.fontWeight = "700";
+      node.style.lineHeight = "1.25";
+      node.style.letterSpacing = "0.005em";
+      node.style.whiteSpace = "pre";
+      node.style.color = st.textColor;
+      node.style.textShadow = shadow;
+    });
+    probe.style.position = "absolute";
+    probe.style.visibility = "hidden";
+    probe.style.left = "-99999px";
+    probe.style.top = "0";
+    probe.style.width = "auto";
+    probe.style.textAlign = "left";
+
+    var avail = Math.max(20, wrapW - 2 * padH);
+    var fitsLine = function (line) {
+      probe.textContent = line;
+      return probe.getBoundingClientRect().width <= avail + 0.5;
+    };
+    var pages = [sample.text];
+    if (window.SubtitlePaginate) {
+      pages = window.SubtitlePaginate.paginate(sample.text, { maxLines: st.maxLines, fitsLine: fitsLine });
+    }
+    var idx = Math.max(0, Math.min((state && state.subtitlePage) || 0, pages.length - 1));
+    // Hidden captions show nothing over the sample video, exactly like the
+    // overlay when Hide is active.
+    var hidden = !!(state && state.subtitleHidden);
+    textEl.textContent = hidden ? "" : (pages[idx] || "");
+    if (hidden) {
+      metaEl.textContent = "";
+      metaEl.hidden = true;
+    }
+    box.style.display = hidden ? "none" : (mode === "box" ? "inline-block" : "block");
   }
 
   // --- Tab switching ---

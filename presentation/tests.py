@@ -22,7 +22,12 @@ from django.contrib.staticfiles import finders
 from django.core.files.uploadedfile import SimpleUploadedFile
 from PIL import Image, ImageOps
 
-from .consumer import _split_lyrics, split_song_slides
+from .consumer import (
+    _split_lyrics,
+    split_song_slides,
+    normalize_subtitle,
+    DEFAULT_SUBTITLE,
+)
 from .scripture import (
     parse_reference,
     build_slides,
@@ -2968,6 +2973,586 @@ class ConnectAssetsTests(StaticAssetMixin, django.test.TestCase):
                 body = self.asset(rel)
                 for name in stale:
                     self.assertNotIn(name, body, f"{rel} still references {name}")
+
+
+class SubtitleModeTests(django.test.TransactionTestCase):
+    """Subtitle Mode: separate overlay page + /ws/subtitle route, pagination
+    stepping, live style broadcasts, persistence and reconnect."""
+
+    async def _open_all(self, connect_subtitle=True, connect_display=True):
+        song = await sync_to_async(Song.objects.create)(title="Test Song", author="Tester")
+        await sync_to_async(SongSection.objects.create)(
+            song=song, label="Verse 1", lyrics="Line one\nLine two", order=0)
+        await sync_to_async(SongSection.objects.create)(
+            song=song, label="Chorus", lyrics="Chorus text\nMore chorus", order=1)
+
+        subtitle = None
+        sub_init = None
+        if connect_subtitle:
+            subtitle = WebsocketCommunicator(application, f"/ws/subtitle/{ROOM_CODE}/")
+            connected, _ = await subtitle.connect()
+            self.assertTrue(connected)
+            sub_init = await subtitle.receive_json_from()
+
+        display = None
+        if connect_display:
+            display = WebsocketCommunicator(application, f"/ws/room/{ROOM_CODE}/")
+            connected, _ = await display.connect()
+            self.assertTrue(connected)
+            await display.receive_json_from()
+
+        control = WebsocketCommunicator(application, f"/ws/control/{ROOM_CODE}/")
+        connected, _ = await control.connect()
+        self.assertTrue(connected)
+        control_init = await control.receive_json_from()
+        return song.id, display, control, subtitle, control_init, sub_init
+
+    async def _present(self, control, display, subtitle, song_id):
+        await control.send_json_to({"type": "command", "command": {
+            "action": "present_song", "id": song_id}})
+        state_msg = await control.receive_json_from()
+        if display is not None:
+            disp_msg = await display.receive_json_from()
+            self.assertEqual(disp_msg["type"], "state")
+        view_msg = None
+        if subtitle is not None:
+            view_msg = await subtitle.receive_json_from()
+        return state_msg, view_msg
+
+    async def test_subtitle_route_connects_and_receives_plain_caption_view(self):
+        song_id, display, control, subtitle, control_init, sub_init = await self._open_all()
+        self.assertEqual(control_init["state"]["subtitleConnected"], True)
+        self.assertEqual(sub_init["type"], "state")
+        self.assertIn("subtitle", sub_init["state"])
+        self.assertEqual(sub_init["state"]["subtitleView"]["visible"], False)
+
+        state_msg, view_msg = await self._present(control, display, subtitle, song_id)
+        self.assertEqual(state_msg["state"]["contentType"], "song")
+        self.assertEqual(view_msg["type"], "subtitle_view")
+        view = view_msg["view"]
+        self.assertTrue(view["visible"])
+        self.assertEqual(view["source"], "song")
+        self.assertEqual(view["text"], "Line one\nLine two")
+        self.assertEqual(view["meta"]["title"], "Test Song")
+        self.assertEqual(view["page"], 0)
+        # No camera/speech/extra source commands leak into the payload.
+        self.assertEqual(set(view.keys()),
+                         {"visible", "page", "pageCount", "token", "source", "text", "meta"})
+
+        await subtitle.disconnect()
+        await display.disconnect()
+        await control.disconnect()
+
+    async def test_next_prev_walk_caption_pages_then_slide(self):
+        song_id, display, control, subtitle, _, _ = await self._open_all()
+        await self._present(control, display, subtitle, song_id)
+
+        # Overlay measured 3 caption pages for the first slide.
+        token = (await sync_to_async(Room.objects.get)(code=ROOM_CODE))
+        state = json.loads(token.state)
+        self.assertEqual(state["slideIndex"], 0)
+
+        sub_view = {"type": "subtitle_pages", "token": f"song:{song_id}:0", "count": 3}
+        await subtitle.send_json_to(sub_view)
+        page_msg = await subtitle.receive_json_from()
+        self.assertEqual(page_msg["type"], "subtitle_page")
+        self.assertEqual(page_msg["pageCount"], 3)
+        room_page = await control.receive_json_from()
+        self.assertEqual(room_page["type"], "subtitle_page")
+        self.assertEqual(room_page["pageCount"], 3)
+        disp_page = await display.receive_json_from()
+        self.assertEqual(disp_page["type"], "subtitle_page")
+
+        # Next steps caption 1 -> 2 without advancing the projector slide.
+        await control.send_json_to({"type": "command", "command": {"action": "next"}})
+        msg = await subtitle.receive_json_from()
+        self.assertEqual(msg["type"], "subtitle_view")
+        self.assertEqual(msg["view"]["page"], 1)
+        self.assertEqual(msg["view"]["pageCount"], 3)
+        msg = await subtitle.receive_json_from()
+        self.assertEqual(msg["type"], "subtitle_page")
+        self.assertEqual(msg["page"], 1)
+        msg = await control.receive_json_from()
+        self.assertEqual(msg["type"], "subtitle_page")
+        self.assertEqual(msg["page"], 1)
+        msg = await display.receive_json_from()
+        self.assertEqual(msg["type"], "subtitle_page")
+        room = await sync_to_async(Room.objects.get)(code=ROOM_CODE)
+        self.assertEqual(json.loads(room.state)["slideIndex"], 0)
+        self.assertEqual(json.loads(room.state)["subtitlePage"], 1)
+
+        # Next steps caption 2 -> 3.
+        await control.send_json_to({"type": "command", "command": {"action": "next"}})
+        msg = await subtitle.receive_json_from()
+        self.assertEqual(msg["view"]["page"], 2)
+        msg = await subtitle.receive_json_from()
+        self.assertEqual(msg["page"], 2)
+        await control.receive_json_from()
+        await display.receive_json_from()
+
+        # Next on the final caption page advances the slide.
+        await control.send_json_to({"type": "command", "command": {"action": "next"}})
+        msg = await subtitle.receive_json_from()
+        self.assertEqual(msg["type"], "subtitle_view")
+        self.assertEqual(msg["view"]["token"], f"song:{song_id}:1")
+        self.assertEqual(msg["view"]["page"], 0)
+        self.assertEqual(msg["view"]["text"], "Chorus text\nMore chorus")
+        msg = await subtitle.receive_json_from()
+        self.assertEqual(msg["type"], "subtitle_page")
+        msg = await display.receive_json_from()
+        self.assertEqual(msg["type"], "slide_change")
+        self.assertEqual(msg["slideIndex"], 1)
+        msg = await display.receive_json_from()
+        self.assertEqual(msg["type"], "subtitle_page")
+        msg = await display.receive_json_from()
+        self.assertEqual(msg["type"], "subtitle_hidden")
+        msg = await control.receive_json_from()
+        self.assertEqual(msg["type"], "slide_change")
+        self.assertEqual(msg["slideIndex"], 1)
+        await control.receive_json_from()
+        await control.receive_json_from()
+
+        # Prev at caption page 0 goes back to the previous slide.
+        await control.send_json_to({"type": "command", "command": {"action": "prev"}})
+        msg = await subtitle.receive_json_from()
+        self.assertEqual(msg["type"], "subtitle_view")
+        self.assertEqual(msg["view"]["token"], f"song:{song_id}:0")
+        msg = await subtitle.receive_json_from()
+        self.assertEqual(msg["type"], "subtitle_page")
+        msg = await display.receive_json_from()
+        self.assertEqual(msg["type"], "slide_change")
+        self.assertEqual(msg["slideIndex"], 0)
+        msg = await display.receive_json_from()
+        self.assertEqual(msg["type"], "subtitle_page")
+        msg = await display.receive_json_from()
+        self.assertEqual(msg["type"], "subtitle_hidden")
+        await control.receive_json_from()
+        await control.receive_json_from()
+        await control.receive_json_from()
+
+        # Prev at caption page 0 on slide 0 is a strict no-op (no slide change).
+        await control.send_json_to({"type": "command", "command": {"action": "prev"}})
+        # Nothing should reach the display or the overlay.
+        self.assertTrue(await display.receive_nothing(timeout=0.15))
+        self.assertTrue(await subtitle.receive_nothing(timeout=0.05))
+
+        await subtitle.disconnect()
+        await display.disconnect()
+        await control.disconnect()
+
+    async def test_without_overlay_next_prev_behave_exactly_as_before(self):
+        song_id, display, control, subtitle, _, _ = await self._open_all(connect_subtitle=False)
+        self.assertEqual(subtitle, None)
+        await self._present(control, display, subtitle, song_id)
+        await control.send_json_to({"type": "command", "command": {"action": "next"}})
+        msg = await display.receive_json_from()
+        self.assertEqual(msg["type"], "slide_change")
+        self.assertEqual(msg["slideIndex"], 1)
+        await display.disconnect()
+        await control.disconnect()
+
+    async def test_blank_and_non_caption_content_clear_overlay(self):
+        song_id, display, control, subtitle, _, _ = await self._open_all()
+        await sync_to_async(Announcement.objects.create)(title="News", body="Hello")
+
+        await self._present(control, display, subtitle, song_id)
+
+        # Blank hides the caption on the overlay.
+        await control.send_json_to({"type": "command", "command": {"action": "blank", "blank": True}})
+        msg = await subtitle.receive_json_from()
+        self.assertEqual(msg["type"], "subtitle_view")
+        self.assertFalse(msg["view"]["visible"])
+        msg = await display.receive_json_from()
+        self.assertEqual(msg["type"], "blank")
+        msg = await control.receive_json_from()
+        self.assertEqual(msg["type"], "blank")
+
+        # Unblank shows it again.
+        await control.send_json_to({"type": "command", "command": {"action": "blank", "blank": False}})
+        msg = await subtitle.receive_json_from()
+        self.assertTrue(msg["view"]["visible"])
+        await display.receive_json_from()
+        await control.receive_json_from()
+
+        # Announcements have no caption.
+        ann = await sync_to_async(Announcement.objects.first)()
+        await control.send_json_to({"type": "command", "command": {
+            "action": "present_announcement", "id": ann.id}})
+        msg = await subtitle.receive_json_from()
+        self.assertEqual(msg["type"], "subtitle_view")
+        self.assertFalse(msg["view"]["visible"])
+        self.assertEqual(msg["view"]["token"], None)
+        self.assertEqual(msg["view"]["text"], "")
+        await display.receive_json_from()
+        await control.receive_json_from()
+
+        await subtitle.disconnect()
+        await display.disconnect()
+        await control.disconnect()
+
+    async def test_hide_and_show_survive_until_advance_or_show(self):
+        song_id, display, control, subtitle, _, _ = await self._open_all()
+        await self._present(control, display, subtitle, song_id)
+
+        await control.send_json_to({"type": "command", "command": {
+            "action": "hide_subtitle", "hidden": True}})
+        msg = await subtitle.receive_json_from()
+        self.assertEqual(msg["type"], "subtitle_view")
+        self.assertFalse(msg["view"]["visible"])
+        msg = await display.receive_json_from()
+        self.assertEqual(msg["type"], "subtitle_hidden")
+        self.assertTrue(msg["hidden"])
+        msg = await control.receive_json_from()
+        self.assertEqual(msg["type"], "subtitle_hidden")
+        self.assertTrue(msg["hidden"])
+
+        # Showing explicitly brings it back.
+        await control.send_json_to({"type": "command", "command": {
+            "action": "hide_subtitle", "hidden": False}})
+        msg = await subtitle.receive_json_from()
+        self.assertTrue(msg["view"]["visible"])
+        msg = await display.receive_json_from()
+        self.assertFalse(msg["hidden"])
+        await control.receive_json_from()
+
+        # Hiding again, then advancing to the next slide resets to visible.
+        await control.send_json_to({"type": "command", "command": {
+            "action": "hide_subtitle", "hidden": True}})
+        await subtitle.receive_json_from()
+        await display.receive_json_from()
+        await control.receive_json_from()
+        await control.send_json_to({"type": "command", "command": {"action": "next"}})
+        msg = await subtitle.receive_json_from()
+        self.assertEqual(msg["type"], "subtitle_view")
+        self.assertTrue(msg["view"]["visible"])
+        self.assertEqual(msg["view"]["token"], f"song:{song_id}:1")
+        # drain the rest: page + hidden/presence summary to the room, page to
+        # the overlay group.
+        await subtitle.receive_json_from()
+        for _ in range(3):
+            await display.receive_json_from()
+        for _ in range(3):
+            await control.receive_json_from()
+
+        await subtitle.disconnect()
+        await display.disconnect()
+        await control.disconnect()
+
+    async def test_set_subtitle_broadcasts_live_and_persists_separately(self):
+        _, display, control, subtitle, control_init, _ = await self._open_all()
+        default_styles = control_init["state"]["styles"]
+
+        # Non-layout change: live broadcast, no layout reset.
+        await control.send_json_to({"type": "command", "command": {
+            "action": "set_subtitle", "subtitle": {"textColor": "#FF0000"}}})
+        msg = await subtitle.receive_json_from()
+        self.assertEqual(msg["type"], "subtitle_style_change")
+        self.assertEqual(msg["subtitle"]["textColor"], "#ff0000")
+        self.assertFalse(msg["layoutChanged"])
+        self.assertEqual(msg["pageCount"], 1)
+        cmsg = await control.receive_json_from()
+        self.assertEqual(cmsg["type"], "subtitle_style_change")
+        dmsg = await display.receive_json_from()
+        self.assertEqual(dmsg["type"], "subtitle_style_change")
+
+        # Layout change resets page / count and marks layoutChanged.
+        await control.send_json_to({"type": "command", "command": {
+            "action": "set_subtitle", "subtitle": {"maxLines": 3}}})
+        msg = await subtitle.receive_json_from()
+        self.assertTrue(msg["layoutChanged"])
+        self.assertEqual(msg["subtitle"]["maxLines"], 3)
+        self.assertEqual(msg["page"], 0)
+        self.assertEqual(msg["pageCount"], 1)
+        await control.receive_json_from()
+        await display.receive_json_from()
+
+        # Out-of-range / invalid values are clamped or ignored.
+        await control.send_json_to({"type": "command", "command": {
+            "action": "set_subtitle", "subtitle": {
+                "size": 99999, "marginX": -50, "marginBottom": 99999,
+                "maxLines": 99, "font": "comic-sans", "textColor": "red",
+                "outline": {"enabled": True, "color": "#abc", "width": -3},
+                "background": {"mode": "bad", "color": "#123456", "opacity": 9},
+                "animation": {"type": "spin", "speedMs": 1},
+            }}})
+        msg = await subtitle.receive_json_from()
+        sub = msg["subtitle"]
+        self.assertEqual(sub["size"], 160)
+        self.assertEqual(sub["marginX"], 0)
+        self.assertEqual(sub["marginBottom"], 400)
+        self.assertEqual(sub["maxLines"], 6)
+        self.assertEqual(sub["font"], "noto-sans")
+        self.assertEqual(sub["textColor"], "#ff0000")
+        self.assertEqual(sub["outline"]["width"], 0)
+        self.assertEqual(sub["outline"]["color"], "#000000")
+        self.assertEqual(sub["background"]["mode"], "box")
+        self.assertEqual(sub["background"]["color"], "#123456")
+        self.assertEqual(sub["background"]["opacity"], 1.0)
+        self.assertEqual(sub["animation"]["type"], "fade")
+        self.assertEqual(sub["animation"]["speedMs"], 100)
+        await control.receive_json_from()
+        await display.receive_json_from()
+
+        # Persisted under state["subtitle"], styles untouched, no transient keys.
+        room = await sync_to_async(Room.objects.get)(code=ROOM_CODE)
+        persisted = json.loads(room.state)
+        self.assertEqual(persisted["subtitle"]["textColor"], "#ff0000")
+        self.assertEqual(persisted["subtitle"]["maxLines"], 6)
+        self.assertEqual(persisted["styles"], default_styles)
+        self.assertNotIn("subtitleView", persisted)
+        self.assertNotIn("subtitleConnected", persisted)
+
+        # Reconnect gets the persisted settings in its snapshot.
+        again = WebsocketCommunicator(application, f"/ws/subtitle/{ROOM_CODE}/")
+        connected, _ = await again.connect()
+        self.assertTrue(connected)
+        init = await again.receive_json_from()
+        self.assertEqual(init["state"]["subtitle"]["textColor"], "#ff0000")
+        self.assertEqual(init["state"]["subtitle"]["maxLines"], 6)
+
+        # The overlay reconnecting refreshes the room's presence flag.
+        await again.disconnect()
+        await subtitle.disconnect()
+        await display.disconnect()
+        await control.disconnect()
+
+    async def test_overlay_reconnect_gets_fresh_snapshot_after_drop(self):
+        song_id, display, control, subtitle, _, _ = await self._open_all()
+        await self._present(control, display, subtitle, song_id)
+        token = f"song:{song_id}:0"
+        await subtitle.send_json_to({"type": "subtitle_pages", "token": token, "count": 3})
+        # Page count is reported to the overlay group and the room group.
+        msg = await subtitle.receive_json_from()
+        self.assertEqual(msg["type"], "subtitle_page")
+        msg = await control.receive_json_from()
+        self.assertEqual(msg["type"], "subtitle_page")
+        msg = await display.receive_json_from()
+        self.assertEqual(msg["type"], "subtitle_page")
+        await control.send_json_to({"type": "command", "command": {"action": "next"}})
+        msg = await subtitle.receive_json_from()
+        self.assertEqual(msg["view"]["page"], 1)
+        await subtitle.receive_json_from()
+        await control.receive_json_from()
+        await display.receive_json_from()
+
+        # Simulate a network drop: the overlay disappears, the room keeps
+        # its page state, and a new overlay connection resumes on page 1.
+        from .consumer import presence
+        await subtitle.disconnect()
+        self.assertEqual(presence(ROOM_CODE).get("subtitle", 0), 0)
+
+        again = WebsocketCommunicator(application, f"/ws/subtitle/{ROOM_CODE}/")
+        connected, _ = await again.connect()
+        self.assertTrue(connected)
+        init = await again.receive_json_from()
+        self.assertEqual(init["type"], "state")
+        view = init["state"]["subtitleView"]
+        self.assertTrue(view["visible"])
+        self.assertEqual(view["page"], 1)
+        self.assertEqual(view["pageCount"], 3)
+        self.assertEqual(view["text"], "Line one\nLine two")
+        await again.disconnect()
+        await display.disconnect()
+        await control.disconnect()
+
+    async def test_subtitle_commands_from_non_subtitle_role_are_ignored(self):
+        _, display, control, subtitle, _, _ = await self._open_all()
+        await control.send_json_to({"type": "subtitle_pages", "token": "nope", "count": 9})
+        # No broadcast should be triggered by a bad report from a controller.
+        self.assertTrue(await subtitle.receive_nothing(timeout=0.15))
+        self.assertTrue(await display.receive_nothing(timeout=0.05))
+        await subtitle.disconnect()
+        await display.disconnect()
+        await control.disconnect()
+
+
+class SubtitleSettingsValidationTests(django.test.SimpleTestCase):
+    def test_defaults_are_complete_and_isolated(self):
+        out = normalize_subtitle({})
+        self.assertEqual(out, DEFAULT_SUBTITLE)
+        self.assertIsNot(out, DEFAULT_SUBTITLE)
+
+    def test_partial_update_does_not_mutate_inputs_or_drop_fields(self):
+        current = normalize_subtitle({"textColor": "#00ff00", "size": 80})
+        updated = normalize_subtitle({"size": 100}, current)
+        self.assertEqual(updated["size"], 100)
+        self.assertEqual(updated["textColor"], "#00ff00")
+        self.assertEqual(current["size"], 80)
+        self.assertEqual(current["textColor"], "#00ff00")
+
+    def test_numbers_are_clamped_and_rounded(self):
+        out = normalize_subtitle({
+            "size": 5, "widthPct": 200, "marginX": 9999, "marginBottom": 0,
+            "maxLines": 0, "outline": {"width": 2.34},
+            "background": {"opacity": 0.555},
+            "animation": {"speedMs": 99999},
+        })
+        self.assertEqual(out["size"], 24)
+        self.assertEqual(out["widthPct"], 100)
+        self.assertEqual(out["marginX"], 480)
+        self.assertEqual(out["marginBottom"], 0)
+        self.assertEqual(out["maxLines"], 1)
+        self.assertEqual(out["outline"]["width"], 2.3)
+        self.assertEqual(out["background"]["opacity"], 0.56)
+        self.assertEqual(out["animation"]["speedMs"], 1200)
+
+    def test_non_numeric_and_bad_colors_are_ignored(self):
+        out = normalize_subtitle({
+            "size": True, "widthPct": "50", "textColor": "white",
+            "font": "unknown", "align": "justify", "vAlign": "top",
+            "background": {"opacity": float("nan")},
+        })
+        self.assertEqual(out["size"], DEFAULT_SUBTITLE["size"])
+        self.assertEqual(out["widthPct"], DEFAULT_SUBTITLE["widthPct"])
+        self.assertEqual(out["textColor"], "#ffffff")
+        self.assertEqual(out["font"], "noto-sans")
+        self.assertEqual(out["align"], "center")
+        self.assertEqual(out["vAlign"], "top")
+        self.assertEqual(out["background"]["opacity"], 0.65)
+
+
+class SubtitlePageTests(django.test.TestCase):
+    def test_subtitle_route_wins_over_wildcard_display_route(self):
+        r = self.client.get(f"/display/subtitle?room={ROOM_CODE}")
+        self.assertEqual(r.status_code, 200)
+        html = r.content.decode()
+        self.assertIn("Subtitles", html)
+        self.assertIn("presentation/css/subtitle.css", html)
+        self.assertIn("presentation/js/subtitle.js", html)
+        self.assertIn("presentation/js/subtitle-paginate.js", html)
+        self.assertIn("presentation/css/fonts.css", html)
+        self.assertIn(f'window.ROOM_CODE = "{ROOM_CODE}"', html)
+        self.assertTrue(Room.objects.filter(code=ROOM_CODE).exists())
+
+    def test_fullscreen_display_page_is_unchanged(self):
+        r = self.client.get(f"/display/{ROOM_CODE}")
+        self.assertEqual(r.status_code, 200)
+        html = r.content.decode()
+        self.assertIn("presentation/js/display.js", html)
+        self.assertNotIn("subtitle.js", html)
+
+    def test_subtitle_page_defaults_to_church1_when_room_missing(self):
+        r = self.client.get("/display/subtitle")
+        self.assertEqual(r.status_code, 200)
+        self.assertIn('window.ROOM_CODE = "CHURCH1"', r.content.decode())
+
+    def test_overlay_assets_are_local_and_transparent(self):
+        css = (settings.STATICFILES_DIRS[0] / "presentation/css/subtitle.css").read_text()
+        self.assertIn("background: transparent", css)
+        self.assertIn("transparent !important", css)
+        self.assertNotIn("http://", css)
+        self.assertNotIn("https://", css)
+        for rel in ("presentation/js/subtitle.js",
+                    "presentation/js/subtitle-paginate.js"):
+            body = (settings.STATICFILES_DIRS[0] / rel).read_text()
+            with self.subTest(asset=rel):
+                self.assertNotIn("http://", body)
+                self.assertNotIn("https://", body)
+                self.assertIsNotNone(finders.find(rel))
+
+    def test_overlay_js_reconnects_and_never_advances_on_its_own(self):
+        js = (settings.STATICFILES_DIRS[0] / "presentation/js/subtitle.js").read_text()
+        self.assertIn("ws.onclose", js)
+        self.assertIn("scheduleReconnect", js)
+        self.assertIn("/ws/subtitle/", js)
+        self.assertNotIn("setInterval", js)
+        # No speech/AI surface in this phase.
+        self.assertNotIn("SpeechRecognition", js)
+        self.assertNotIn("fetch(", js)
+
+    def test_control_page_has_subtitles_tab(self):
+        html = self.client.get(f"/control?room={ROOM_CODE}").content.decode()
+        self.assertIn('data-tab="subtitles"', html)
+        self.assertIn("subtitle-paginate.js", html)
+
+
+class SubtitlePaginationTests(django.test.SimpleTestCase):
+    """Run the browser pagination module under Node with a deterministic
+    fake width test, so line/word/punctuation rules are verified without DOM."""
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls.node = shutil.which("node")
+        cls.module = os.path.join(
+            os.path.dirname(os.path.abspath(__file__)),
+            "static", "presentation", "js", "subtitle-paginate.js",
+        )
+
+    def _run(self, script):
+        if not self.node:
+            self.skipTest("node is not installed")
+        import subprocess
+        res = subprocess.run(
+            [self.node, "-e", script, self.module],
+            capture_output=True, text=True, timeout=20,
+        )
+        if res.returncode != 0:
+            self.fail("node pagination check failed:\n%s\n%s" % (res.stdout, res.stderr))
+
+    def test_long_verse_without_line_breaks_splits_into_bounded_pages(self):
+        self._run(r"""
+const P = require(process.argv[1]);
+const text = "For God so loved the world that he gave his only begotten Son that whosoever believeth in him should not perish but have everlasting life";
+const fits = s => s.length <= 24;
+const pages = P.paginate(text, { maxLines: 2, fitsLine: fits });
+if (pages.length < 2) throw new Error("expected multiple pages, got " + JSON.stringify(pages));
+for (const page of pages) {
+  const lines = page.split("\n");
+  if (lines.length < 1 || lines.length > 2) throw new Error("too many lines: " + JSON.stringify(page));
+  for (const line of lines) {
+    if (line.length > 24) throw new Error("line did not fit: " + line);
+  }
+}
+const gotWords = pages.join("\n").split(/\s+/).filter(Boolean);
+const wantWords = text.split(/\s+/);
+if (JSON.stringify(gotWords) !== JSON.stringify(wantWords)) throw new Error("words changed or split");
+""")
+
+    def test_punctuation_breaks_before_spaces(self):
+        self._run(r"""
+const P = require(process.argv[1]);
+const pages = P.paginate("alpha beta, gamma delta", { maxLines: 1, fitsLine: s => s.length <= 20 });
+if (JSON.stringify(pages) !== JSON.stringify(["alpha beta,", "gamma delta"]))
+  throw new Error("punctuation break missing: " + JSON.stringify(pages));
+""")
+
+    def test_explicit_line_breaks_are_kept(self):
+        self._run(r"""
+const P = require(process.argv[1]);
+const pages = P.paginate("line one\nline two\nline three\nline four", { maxLines: 2, fitsLine: s => s.length <= 40 });
+if (JSON.stringify(pages) !== JSON.stringify(["line one\nline two", "line three\nline four"]))
+  throw new Error("line breaks changed: " + JSON.stringify(pages));
+""")
+
+    def test_never_splits_inside_a_word(self):
+        self._run(r"""
+const P = require(process.argv[1]);
+const text = "short exceptionallylongword tail";
+const pages = P.paginate(text, { maxLines: 1, fitsLine: s => s.length <= 10 });
+const lines = pages.join("\n").split("\n");
+if (!lines.includes("exceptionallylongword")) throw new Error("long word was split: " + JSON.stringify(pages));
+""")
+
+    def test_yoruba_tone_marks_and_underdots_are_preserved(self):
+        self._run(r"""
+const P = require(process.argv[1]);
+const text = "Nítorí pé Ọlọ́run fẹ́ ayé gán ni, tí ó fi ọmọ rẹ̀ kan ṣoṣo fúnni, kí gbogbo ẹni tí ó gbà á gbọ́ má bà á ṣègbé, ṣùgbọ́n kí ó lè ní ìyè àìnípẹ̀kun.";
+const pages = P.paginate(text, { maxLines: 2, fitsLine: s => s.length <= 22 });
+if (pages.length < 2) throw new Error("expected split pages");
+for (const page of pages) {
+  if (page.split("\n").length > 2) throw new Error("page overflow");
+}
+const gotWords = pages.join("\n").split(/\s+/).filter(Boolean);
+const wantWords = text.split(/\s+/);
+if (JSON.stringify(gotWords) !== JSON.stringify(wantWords))
+  throw new Error("Yoruba words or marks changed");
+const flat = pages.join("\n");
+for (const mark of ["\u1ECC", "\u1ECD", "\u1EB9", "\u0301", "\u0300", "\u0323"]) {
+  if (text.includes(mark) && !flat.includes(mark))
+    throw new Error("lost mark U+" + mark.codePointAt(0).toString(16));
+}
+""")
 
 
 class PackagingContractTests(django.test.SimpleTestCase):

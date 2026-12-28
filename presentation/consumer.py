@@ -88,6 +88,8 @@ Style messages
       (font / text size / background). Content and position are unaffected;
       clients re-render with the new styles.
 """
+import copy
+import math
 import time
 import json
 import re
@@ -123,6 +125,53 @@ OPTIONAL_STYLE_FIELDS = ("textColor", "referenceColor", "bold", "lineSpacing", "
 # carry an alpha channel (see README.md, "Transparent display mode").
 STYLE_BACKGROUND_TYPES = ("color", "image", "transparent", "chroma")
 CHROMA_DEFAULT_COLOR = "#00FF00"
+
+# --- Subtitle Mode ---------------------------------------------------------
+# The subtitle overlay is a second, independent display page
+# (/display/subtitle?room=ROOM). Its settings live under state["subtitle"],
+# completely separate from the projector's state["styles"], so tuning one
+# never changes the other. All geometry values are design pixels at a
+# 1920x1080 reference frame; the overlay scales them to its own viewport.
+SUBTITLE_FONTS = STYLE_FONTS
+SUBTITLE_ALIGNS = ("left", "center", "right")
+SUBTITLE_VALIGNS = ("top", "middle", "bottom")
+SUBTITLE_BG_MODES = ("none", "box", "bar")
+SUBTITLE_ANIMATIONS = ("none", "fade", "slideUp")
+SUBTITLE_SIZE_MIN = 24
+SUBTITLE_SIZE_MAX = 160
+SUBTITLE_WIDTH_MIN = 30
+SUBTITLE_WIDTH_MAX = 100
+SUBTITLE_MARGIN_X_MAX = 480
+SUBTITLE_MARGIN_BOTTOM_MAX = 400
+SUBTITLE_MAX_LINES_MIN = 1
+SUBTITLE_MAX_LINES_MAX = 6
+SUBTITLE_OUTLINE_MAX = 12
+SUBTITLE_OPACITY_MIN = 0.0
+SUBTITLE_OPACITY_MAX = 1.0
+SUBTITLE_SPEED_MIN = 100
+SUBTITLE_SPEED_MAX = 1200
+DEFAULT_SUBTITLE = {
+    "font": "noto-sans",
+    "size": 64,
+    "align": "center",
+    "vAlign": "bottom",
+    "widthPct": 90,
+    "marginX": 60,
+    "marginBottom": 60,
+    "maxLines": 2,
+    "textColor": "#ffffff",
+    "outline": {"enabled": True, "color": "#000000", "width": 3},
+    "shadow": {"enabled": True},
+    "showReference": True,
+    "showTitle": True,
+    "background": {"mode": "box", "color": "#000000", "opacity": 0.65},
+    "animation": {"type": "fade", "speedMs": 300},
+}
+# Changing any of these changes how text wraps, so the overlay re-paginates
+# and the server moves back to the first caption page.
+SUBTITLE_LAYOUT_KEYS = ("font", "size", "widthPct", "marginX", "maxLines")
+# Derived on every read, never persisted into Room.state.
+SUBTITLE_TRANSIENT_KEYS = ("subtitleView", "subtitleConnected")
 
 # Who is currently connected to each room, so the Connect panel can tell the
 # operator whether the phone is actually talking to Proclaim.
@@ -166,12 +215,13 @@ def _presence_remove(room_code, role, channel_name):
 
 
 def presence(room_code):
-    """How many controllers / displays are connected to a room right now."""
+    """How many controllers / displays / subtitle overlays are connected."""
     with _PRESENCE_LOCK:
         entry = _PRESENCE.get(room_code) or {}
         return {
             "control": len(entry.get("control", ())),
             "display": len(entry.get("display", ())),
+            "subtitle": len(entry.get("subtitle", ())),
         }
 
 
@@ -214,6 +264,167 @@ def normalize_background(bg):
     return out
 
 
+def _subtitle_number(value, lo, hi, digits=0):
+    """Clamp a numeric subtitle setting into its allowed range."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    if not math.isfinite(value):
+        return None
+    v = max(lo, min(hi, float(value)))
+    if digits == 0:
+        return int(round(v))
+    step = 10 ** (-digits)
+    return round(round(v / step) * step, digits)
+
+
+def _subtitle_hex(value):
+    if isinstance(value, str) and STYLE_HEX_RE.match(value):
+        return value.lower()
+    return None
+
+
+def normalize_subtitle(raw, current=None):
+    """Merge a partial subtitle settings update over the current defaults.
+
+    Invalid or out-of-range values are ignored (or clamped for numbers), so a
+    bad phone payload can never make the overlay unreadable. Returns a fresh
+    dict; neither argument is mutated.
+    """
+    out = copy.deepcopy(DEFAULT_SUBTITLE)
+    if isinstance(current, dict):
+        _merge_subtitle(out, current)
+    if isinstance(raw, dict):
+        _merge_subtitle(out, raw)
+    return out
+
+
+def _merge_subtitle(out, src):
+    if src.get("font") in SUBTITLE_FONTS:
+        out["font"] = src["font"]
+    v = _subtitle_number(src.get("size"), SUBTITLE_SIZE_MIN, SUBTITLE_SIZE_MAX)
+    if v is not None:
+        out["size"] = v
+    if src.get("align") in SUBTITLE_ALIGNS:
+        out["align"] = src["align"]
+    if src.get("vAlign") in SUBTITLE_VALIGNS:
+        out["vAlign"] = src["vAlign"]
+    v = _subtitle_number(src.get("widthPct"), SUBTITLE_WIDTH_MIN, SUBTITLE_WIDTH_MAX)
+    if v is not None:
+        out["widthPct"] = v
+    v = _subtitle_number(src.get("marginX"), 0, SUBTITLE_MARGIN_X_MAX)
+    if v is not None:
+        out["marginX"] = v
+    v = _subtitle_number(src.get("marginBottom"), 0, SUBTITLE_MARGIN_BOTTOM_MAX)
+    if v is not None:
+        out["marginBottom"] = v
+    v = _subtitle_number(src.get("maxLines"), SUBTITLE_MAX_LINES_MIN, SUBTITLE_MAX_LINES_MAX)
+    if v is not None:
+        out["maxLines"] = v
+    h = _subtitle_hex(src.get("textColor"))
+    if h:
+        out["textColor"] = h
+    for key in ("showReference", "showTitle"):
+        if isinstance(src.get(key), bool):
+            out[key] = src[key]
+
+    outline = src.get("outline")
+    if isinstance(outline, dict):
+        if isinstance(outline.get("enabled"), bool):
+            out["outline"]["enabled"] = outline["enabled"]
+        h = _subtitle_hex(outline.get("color"))
+        if h:
+            out["outline"]["color"] = h
+        v = _subtitle_number(outline.get("width"), 0, SUBTITLE_OUTLINE_MAX, digits=1)
+        if v is not None:
+            out["outline"]["width"] = v
+
+    shadow = src.get("shadow")
+    if isinstance(shadow, dict) and isinstance(shadow.get("enabled"), bool):
+        out["shadow"]["enabled"] = shadow["enabled"]
+
+    background = src.get("background")
+    if isinstance(background, dict):
+        if background.get("mode") in SUBTITLE_BG_MODES:
+            out["background"]["mode"] = background["mode"]
+        h = _subtitle_hex(background.get("color"))
+        if h:
+            out["background"]["color"] = h
+        v = _subtitle_number(background.get("opacity"), SUBTITLE_OPACITY_MIN,
+                             SUBTITLE_OPACITY_MAX, digits=2)
+        if v is not None:
+            out["background"]["opacity"] = v
+
+    animation = src.get("animation")
+    if isinstance(animation, dict):
+        if animation.get("type") in SUBTITLE_ANIMATIONS:
+            out["animation"]["type"] = animation["type"]
+        v = _subtitle_number(animation.get("speedMs"), SUBTITLE_SPEED_MIN,
+                             SUBTITLE_SPEED_MAX, digits=0)
+        if v is not None:
+            out["animation"]["speedMs"] = v
+
+
+def subtitle_slide(state):
+    """The plain-text caption source for the current slide, or None.
+
+    Only songs and scripture produce captions today. The shape is deliberately
+    source-independent: another source can later feed (token, text, meta)
+    without changing the overlay's renderer.
+    """
+    ct = state.get("contentType")
+    c = state.get("content") or {}
+    slides = c.get("slides") or []
+    idx = state.get("slideIndex") or 0
+    if idx < 0 or idx >= len(slides):
+        idx = 0
+    slide = slides[idx] if slides else None
+    if not slide:
+        return None
+    if ct == "song":
+        return {
+            "token": "song:%s:%s" % (state.get("itemId") or 0, idx),
+            "source": "song",
+            "text": slide.get("text") or "",
+            "meta": {"title": c.get("title") or "", "label": slide.get("label") or ""},
+        }
+    if ct == "scripture":
+        return {
+            "token": "scripture:%s:%s" % (c.get("reference") or "", idx),
+            "source": "scripture",
+            "text": slide.get("text") or "",
+            "meta": {"reference": slide.get("reference") or c.get("reference") or ""},
+        }
+    return None
+
+
+def subtitle_view(state):
+    """The overlay-facing snapshot: current plain text, page and visibility."""
+    slide = subtitle_slide(state)
+    count = max(1, int(state.get("subtitlePageCount") or 1))
+    page = max(0, min(int(state.get("subtitlePage") or 0), count - 1))
+    visible = bool(
+        slide and slide["text"].strip()
+        and not state.get("blank")
+        and not state.get("subtitleHidden")
+    )
+    return {
+        "visible": visible,
+        "page": page,
+        "pageCount": count,
+        "token": slide["token"] if slide else None,
+        "source": slide["source"] if slide else None,
+        "text": slide["text"] if slide else "",
+        "meta": copy.deepcopy(slide["meta"]) if slide else {},
+    }
+
+
+def reset_subtitle_nav(state):
+    """Back to caption page 0 and visible after content or slide changes."""
+    state["subtitlePage"] = 0
+    state["subtitlePageCount"] = 1
+    state["subtitleHidden"] = False
+
+
 class RoomConsumer(AsyncJsonWebsocketConsumer):
     def __init__(self, *args, **kwargs):
         # The controller connects on a separate route (/ws/control/<room>/) so
@@ -226,7 +437,13 @@ class RoomConsumer(AsyncJsonWebsocketConsumer):
     async def connect(self):
         self.room_code = self.scope["url_route"]["kwargs"]["room_code"]
         self.group = f"room_{self.room_code}"
-        await self.channel_layer.group_add(self.group, self.channel_name)
+        self.subtitle_group = f"subtitle_{self.room_code}"
+        # The subtitle overlay only needs the subtitle feed, so it is kept out
+        # of the room group entirely. Controllers and displays are unchanged.
+        if self.role == "subtitle":
+            await self.channel_layer.group_add(self.subtitle_group, self.channel_name)
+        else:
+            await self.channel_layer.group_add(self.group, self.channel_name)
         await self.accept()
         _presence_add(self.room_code, self.role, self.channel_name)
         # Send current state on connect (reconnection / late display / late operator).
@@ -234,31 +451,139 @@ class RoomConsumer(AsyncJsonWebsocketConsumer):
         # prompt a refresh (see module docstring).
         state = await self.get_room_state()
         await self.send_json({"type": "state", "state": state, "build": build_stamp()})
+        if self.role == "subtitle":
+            await self._broadcast_presence_to_room()
 
     async def disconnect(self, close_code):
         _presence_remove(self.room_code, self.role, self.channel_name)
-        await self.channel_layer.group_discard(self.group, self.channel_name)
+        if self.role == "subtitle":
+            await self.channel_layer.group_discard(self.subtitle_group, self.channel_name)
+            await self._broadcast_presence_to_room()
+        else:
+            await self.channel_layer.group_discard(self.group, self.channel_name)
 
     async def receive_json(self, data):
         msg_type = data.get("type")
         if msg_type == "get_state":
             state = await self.get_room_state()
             await self.send_json({"type": "state", "state": state})
+        elif msg_type == "subtitle_pages":
+            await self.handle_subtitle_pages(data)
         elif msg_type == "command":
             await self.handle_command(data.get("command", {}))
+
+    def _subtitle_connected(self):
+        return presence(self.room_code).get("subtitle", 0) > 0
+
+    async def _broadcast_presence_to_room(self):
+        await self.broadcast_payload({
+            "type": "subtitle_presence",
+            "connected": self._subtitle_connected(),
+            "count": presence(self.room_code).get("subtitle", 0),
+        })
+
+    async def broadcast_subtitle(self, payload):
+        await self.channel_layer.group_send(
+            self.subtitle_group,
+            {"type": "room.message", "payload": payload},
+        )
+
+    async def _notify_subtitle_view(self, state):
+        if not self._subtitle_connected():
+            return
+        await self.broadcast_subtitle({"type": "subtitle_view", "view": subtitle_view(state)})
+
+    async def _notify_subtitle_page(self, state):
+        if not self._subtitle_connected():
+            return
+        payload = {
+            "type": "subtitle_page",
+            "page": int(state.get("subtitlePage") or 0),
+            "pageCount": max(1, int(state.get("subtitlePageCount") or 1)),
+        }
+        await self.broadcast_payload(payload)
+        await self.broadcast_subtitle(payload)
+
+    async def _notify_subtitle_hidden(self, state):
+        if not self._subtitle_connected():
+            return
+        await self.broadcast_payload({
+            "type": "subtitle_hidden",
+            "hidden": bool(state.get("subtitleHidden")),
+        })
+
+    async def _subtitle_step(self, state, delta):
+        """Move one caption page inside the current slide, if allowed.
+
+        Only steps when an overlay is connected and the caption is actually
+        visible. At the first/last page this returns False so the normal
+        slide navigation runs; without an overlay the legacy path is exact.
+        """
+        if not self._subtitle_connected():
+            return False
+        if state.get("blank") or state.get("subtitleHidden"):
+            return False
+        if not subtitle_slide(state):
+            return False
+        count = max(1, int(state.get("subtitlePageCount") or 1))
+        page = max(0, min(int(state.get("subtitlePage") or 0), count - 1))
+        new_page = page + delta
+        if new_page < 0 or new_page >= count:
+            return False
+        state["subtitlePage"] = new_page
+        await self.save_room_state(state)
+        await self._notify_subtitle_view(state)
+        await self._notify_subtitle_page(state)
+        return True
+
+    async def handle_subtitle_pages(self, data):
+        """The overlay reports how many caption pages it measured."""
+        if self.role != "subtitle":
+            return
+        state = await self.get_room_state()
+        slide = subtitle_slide(state)
+        if not slide or data.get("token") != slide["token"]:
+            return
+        try:
+            count = int(data.get("count", 1))
+        except (TypeError, ValueError):
+            return
+        count = max(1, min(count, 50))
+        page = max(0, int(state.get("subtitlePage") or 0))
+        new_page = min(page, count - 1)
+        if state.get("subtitlePageCount") == count and new_page == page:
+            return
+        state["subtitlePageCount"] = count
+        state["subtitlePage"] = new_page
+        await self.save_room_state(state)
+        await self._notify_subtitle_page(state)
+        if new_page != page:
+            await self._notify_subtitle_view(state)
 
     async def handle_command(self, cmd):
         action = cmd.get("action")
         state = await self.get_room_state()
 
         if action == "next":
-            if await self._step(state, +1):
+            if await self._subtitle_step(state, +1):
+                pass
+            elif await self._step(state, +1):
+                reset_subtitle_nav(state)
                 await self.save_room_state(state)
                 await self.broadcast_slide(state)
+                await self._notify_subtitle_view(state)
+                await self._notify_subtitle_page(state)
+                await self._notify_subtitle_hidden(state)
         elif action == "prev":
-            if await self._step(state, -1):
+            if await self._subtitle_step(state, -1):
+                pass
+            elif await self._step(state, -1):
+                reset_subtitle_nav(state)
                 await self.save_room_state(state)
                 await self.broadcast_slide(state)
+                await self._notify_subtitle_view(state)
+                await self._notify_subtitle_page(state)
+                await self._notify_subtitle_hidden(state)
         elif action == "next_item":
             qi = int(state.get("queueIndex", -1))
             if qi >= 0 and await self._goto_queue(state, qi + 1):
@@ -279,13 +604,20 @@ class RoomConsumer(AsyncJsonWebsocketConsumer):
                 await self.broadcast_full(state)
         elif action == "goto_slide":
             idx = int(cmd.get("slideIndex", 0))
+            old_idx = state.get("slideIndex") or 0
             state["slideIndex"] = max(0, min(idx, max(0, state.get("slideCount", 1) - 1)))
+            if state["slideIndex"] != old_idx:
+                reset_subtitle_nav(state)
             await self.save_room_state(state)
             await self.broadcast_slide(state)
+            await self._notify_subtitle_view(state)
+            await self._notify_subtitle_page(state)
+            await self._notify_subtitle_hidden(state)
         elif action == "blank":
             state["blank"] = bool(cmd.get("blank", True))
             await self.save_room_state(state)
             await self.broadcast_payload({"type": "blank", "blank": state["blank"]})
+            await self._notify_subtitle_view(state)
         elif action == "stop_countdown":
             state["countdown"] = None
             state["contentType"] = None
@@ -293,6 +625,7 @@ class RoomConsumer(AsyncJsonWebsocketConsumer):
             state["itemId"] = None
             state["slideIndex"] = 0
             state["slideCount"] = 1
+            reset_subtitle_nav(state)
             await self.save_room_state(state)
             await self.broadcast_full(state)
         elif action == "clear":
@@ -304,6 +637,7 @@ class RoomConsumer(AsyncJsonWebsocketConsumer):
             state["countdown"] = None
             state["blank"] = False
             state["queueIndex"] = -1
+            reset_subtitle_nav(state)
             await self.save_room_state(state)
             await self.broadcast_full(state)
         elif action == "goto_queue":
@@ -338,6 +672,34 @@ class RoomConsumer(AsyncJsonWebsocketConsumer):
             self._set_style(state, cmd.get("styles", {}))
             await self.save_room_state(state)
             await self.broadcast_payload({"type": "style_change", "styles": state["styles"]})
+        elif action == "set_subtitle":
+            before = state.get("subtitle") or {}
+            state["subtitle"] = normalize_subtitle(cmd.get("subtitle", {}), before)
+            layout_changed = any(
+                before.get(k) != state["subtitle"].get(k) for k in SUBTITLE_LAYOUT_KEYS
+            )
+            if layout_changed:
+                state["subtitlePage"] = 0
+                state["subtitlePageCount"] = 1
+            await self.save_room_state(state)
+            # Style updates are applied live by the overlay without replaying
+            # the entrance animation; the layout reset travels in the same
+            # message so a re-paginate never flashes.
+            payload = {
+                "type": "subtitle_style_change",
+                "subtitle": state["subtitle"],
+                "page": int(state.get("subtitlePage") or 0),
+                "pageCount": max(1, int(state.get("subtitlePageCount") or 1)),
+                "layoutChanged": layout_changed,
+            }
+            await self.broadcast_payload(payload)
+            if self._subtitle_connected():
+                await self.broadcast_subtitle(payload)
+        elif action == "hide_subtitle":
+            state["subtitleHidden"] = bool(cmd.get("hidden", True))
+            await self.save_room_state(state)
+            await self._notify_subtitle_view(state)
+            await self._notify_subtitle_hidden(state)
         elif action == "set_translation":
             if self._set_translation(state, cmd.get("translation")):
                 await self.save_room_state(state)
@@ -368,6 +730,7 @@ class RoomConsumer(AsyncJsonWebsocketConsumer):
             "countdown": None,
             "blank": False,
         })
+        reset_subtitle_nav(state)
         return True
 
     async def _present_scripture(self, state, cmd):
@@ -418,6 +781,7 @@ class RoomConsumer(AsyncJsonWebsocketConsumer):
             "blank": False,
             "translation": translation,
         })
+        reset_subtitle_nav(state)
         return True, None
 
     async def _present_announcement(self, state, ann_id):
@@ -433,6 +797,7 @@ class RoomConsumer(AsyncJsonWebsocketConsumer):
             "countdown": None,
             "blank": False,
         })
+        reset_subtitle_nav(state)
         return True
 
     async def _present_image(self, state, img_id):
@@ -456,6 +821,7 @@ class RoomConsumer(AsyncJsonWebsocketConsumer):
             "countdown": None,
             "blank": False,
         })
+        reset_subtitle_nav(state)
         return True
 
     def _present_countdown(self, state, cmd):
@@ -470,6 +836,7 @@ class RoomConsumer(AsyncJsonWebsocketConsumer):
             "countdown": {"endTime": int(time.time() * 1000) + seconds * 1000, "title": title},
             "blank": False,
         })
+        reset_subtitle_nav(state)
         return True
 
     def _set_style(self, state, styles):
@@ -594,6 +961,7 @@ class RoomConsumer(AsyncJsonWebsocketConsumer):
         state["itemId"] = None
         state["slideIndex"] = 0 if delta > 0 else len(slides) - 1
         state["slideCount"] = len(slides)
+        reset_subtitle_nav(state)
         return True
 
     # --- persistence helpers ---
@@ -617,16 +985,39 @@ class RoomConsumer(AsyncJsonWebsocketConsumer):
         st.setdefault("styles", dict(DEFAULT_STYLES))
         st.setdefault("translation", DEFAULT_TRANSLATION_ID)
         st.setdefault("queueIndex", -1)
+        # Subtitle settings and navigation are a separate slice of room
+        # state; defaults are merged on every read so old rooms upgrade
+        # without a migration.
+        st["subtitle"] = normalize_subtitle(
+            st.get("subtitle") if isinstance(st.get("subtitle"), dict) else {}, None
+        )
+        try:
+            st["subtitlePage"] = max(0, int(st.get("subtitlePage") or 0))
+        except (TypeError, ValueError):
+            st["subtitlePage"] = 0
+        try:
+            st["subtitlePageCount"] = max(1, int(st.get("subtitlePageCount") or 1))
+        except (TypeError, ValueError):
+            st["subtitlePageCount"] = 1
+        st["subtitlePage"] = min(st["subtitlePage"], st["subtitlePageCount"] - 1)
+        st["subtitleHidden"] = bool(st.get("subtitleHidden"))
+        st["subtitleView"] = subtitle_view(st)
+        st["subtitleConnected"] = self._subtitle_connected()
         return st
 
     async def save_room_state(self, state):
         room = await self._get_room()
-        await sync_to_async(room.set_state)(state)
+        clean = {k: v for k, v in state.items() if k not in SUBTITLE_TRANSIENT_KEYS}
+        await sync_to_async(room.set_state)(clean)
 
     # --- broadcasts ---
 
     async def broadcast_full(self, state):
+        state["subtitleView"] = subtitle_view(state)
+        state["subtitleConnected"] = self._subtitle_connected()
         await self.broadcast_payload({"type": "state", "state": state})
+        if self._subtitle_connected():
+            await self.broadcast_subtitle({"type": "subtitle_view", "view": state["subtitleView"]})
 
     async def broadcast_slide(self, state):
         await self.broadcast_payload({

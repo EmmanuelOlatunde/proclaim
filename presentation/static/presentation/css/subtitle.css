@@ -1,0 +1,151 @@
+/* ============================================================
+   Proclaim — Subtitle Mode overlay (/display/subtitle?room=ROOM)
+   ------------------------------------------------------------
+   A lower-third caption layer for OBS/vMix browser sources. The
+   page itself is always fully transparent: the compositor puts
+   live camera video behind it. Nothing in this file paints the
+   canvas, and only the caption's own optional box/bar has a
+   background.
+
+   Geometry is expressed in 1920x1080 design pixels scaled by
+   --s-unit (one design pixel at the current viewport).
+   ============================================================ */
+
+html, body {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  height: 100%;
+  background: transparent !important;
+  overflow: hidden;
+  -webkit-text-size-adjust: 100%;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.s-stage {
+  position: fixed;
+  inset: 0;
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  background: transparent;
+  pointer-events: none;
+  padding-left: 0;
+  padding-right: 0;
+  font-family: var(--s-font, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif);
+}
+
+.s-stage[data-valign="top"] { justify-content: flex-start; }
+.s-stage[data-valign="middle"] { justify-content: center; }
+.s-stage[data-valign="bottom"] {
+  justify-content: flex-end;
+  padding-bottom: var(--s-margin-bottom, 0px);
+}
+
+.s-wrap {
+  box-sizing: border-box;
+  width: 90%;
+  max-width: 100%;
+  text-align: var(--s-align, center);
+}
+
+.s-box {
+  box-sizing: border-box;
+  display: block;
+  width: 100%;
+  max-width: 100%;
+  padding: 0;
+  margin: 0;
+  color: var(--s-color, #ffffff);
+  background: transparent;
+  text-align: var(--s-align, center);
+  opacity: 0;
+  transform: translateY(calc(40 * var(--s-unit, 1px)));
+  transition: opacity var(--s-speed, 300ms) ease, transform var(--s-speed, 300ms) ease;
+  will-change: opacity, transform;
+}
+
+.s-box.is-visible {
+  opacity: 1;
+  transform: translateY(0);
+}
+
+.s-stage[data-anim="fade"] .s-box {
+  transform: none;
+}
+
+.s-stage[data-anim="none"] .s-box {
+  transition: none;
+}
+
+.s-box.s-no-anim {
+  transition: none !important;
+}
+
+/* Fitted box: shrinks to the text lines and sits at the chosen alignment. */
+.s-stage[data-bg="box"] .s-box {
+  display: inline-block;
+  width: auto;
+  max-width: 100%;
+  padding: calc(10 * var(--s-unit, 1px)) calc(24 * var(--s-unit, 1px));
+  background: var(--s-bg, transparent);
+  border-radius: calc(10 * var(--s-unit, 1px));
+}
+
+/* Full-width bar across the caption width; width 100% + zero side margin
+   reaches edge to edge. */
+.s-stage[data-bg="bar"] .s-box {
+  display: block;
+  width: 100%;
+  padding: calc(12 * var(--s-unit, 1px)) calc(24 * var(--s-unit, 1px));
+  background: var(--s-bg, transparent);
+}
+
+.s-stage[data-bg="none"] .s-box {
+  background: transparent;
+}
+
+.s-meta {
+  font-size: calc(var(--s-size, 64px) * 0.42);
+  line-height: 1.2;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  margin-bottom: calc(6 * var(--s-unit, 1px));
+  color: var(--s-color, #ffffff);
+  text-shadow: var(--s-text-shadow, none);
+  white-space: pre;
+}
+
+.s-meta[hidden] { display: none; }
+
+.s-text {
+  font-family: var(--s-font, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif);
+  font-size: var(--s-size, 64px);
+  font-weight: 700;
+  line-height: 1.25;
+  letter-spacing: 0.005em;
+  text-align: var(--s-align, center);
+  color: var(--s-color, #ffffff);
+  text-shadow: var(--s-text-shadow, none);
+  /* Lines are already broken by subtitle-paginate.js against the real
+     measured width; preserve them and never split a word at runtime. */
+  white-space: pre;
+}
+
+.s-probe {
+  position: absolute;
+  left: -99999px;
+  top: 0;
+  width: auto;
+  max-width: none;
+  height: auto;
+  margin: 0;
+  padding: 0;
+  visibility: hidden;
+  pointer-events: none;
+  white-space: pre;
+  text-align: left;
+}

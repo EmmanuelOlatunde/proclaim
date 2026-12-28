@@ -82,6 +82,20 @@ def display_page(request, room_code):
     })
 
 
+def subtitle_display_page(request):
+    """Transparent lower-third overlay for OBS/vMix browser sources.
+
+    Separate page from the full-screen display so both can run at once and
+    follow the same live slide. The room comes from ?room= (default CHURCH1).
+    """
+    room_code = (request.GET.get("room") or "CHURCH1").strip() or "CHURCH1"
+    Room.objects.get_or_create(code=room_code)
+    return render(request, "presentation/subtitle.html", {
+        "room_code": room_code,
+        "host": _host(request),
+    })
+
+
 # --- Connect (local network discovery) ---
 #
 # Everything here is about making the phone able to reach this laptop. It runs

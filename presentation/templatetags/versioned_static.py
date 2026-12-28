@@ -27,9 +27,12 @@ _BUILD_ASSETS = (
     "presentation/js/display.js",
     "presentation/js/scripture-picker.js",
     "presentation/js/song-slides.js",
+    "presentation/js/subtitle.js",
+    "presentation/js/subtitle-paginate.js",
     "presentation/css/app.css",
     "presentation/css/display.css",
     "presentation/css/presentation.css",
+    "presentation/css/subtitle.css",
 )
 
 

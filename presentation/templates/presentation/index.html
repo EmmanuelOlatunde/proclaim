@@ -118,6 +118,11 @@
                     aria-label="Copy loopback display link for {{ room.code }}">
               Copy link
             </button>
+            <button type="button" class="cc-copy"
+                    data-copy="http://127.0.0.1:{{ network.port }}/display/subtitle?room={{ room.code }}"
+                    aria-label="Copy transparent subtitle overlay link for {{ room.code }}">
+              Copy subtitle link
+            </button>
           </div>
         {% empty %}
           <p class="cc-index__hint">No rooms yet. Open control to create one.</p>
@@ -129,8 +134,10 @@
       </form>
       <div class="cc-index__hint" style="margin-top:10px">
         Copy link copies the <code>127.0.0.1</code> address, which is what a vMix
-        browser source on this laptop should use. For a transparent overlay, use
-        <code>/display/CHURCH1?bg=transparent</code> instead.
+        browser source on this laptop should use. Copy subtitle link copies the
+        transparent caption overlay for OBS or vMix:
+        <code>/display/subtitle?room=CHURCH1</code>. The existing
+        <code>/display/CHURCH1?bg=transparent</code> full-screen overlay still works too.
       </div>
     </div>
   </div>

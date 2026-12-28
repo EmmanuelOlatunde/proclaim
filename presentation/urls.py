@@ -8,6 +8,8 @@ urlpatterns = [
     # Pages
     path("", views.index_page, name="index"),
     path("control", views.control_page, name="control"),
+    # Must sit before the wildcard display route so "subtitle" is the overlay.
+    path("display/subtitle", views.subtitle_display_page, name="subtitle_display"),
     path("display/<str:room_code>", views.display_page, name="display"),
 
     # REST API — Rooms & Queue
