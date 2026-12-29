@@ -94,6 +94,7 @@ import time
 import json
 import re
 import threading
+from urllib.parse import parse_qs
 from channels.generic.websocket import AsyncJsonWebsocketConsumer
 from asgiref.sync import sync_to_async
 from .models import Room, QueueItem, Song, SongSection, Announcement, ImageItem
@@ -167,11 +168,27 @@ DEFAULT_SUBTITLE = {
     "background": {"mode": "box", "color": "#000000", "opacity": 0.65},
     "animation": {"type": "fade", "speedMs": 300},
 }
-# Changing any of these changes how text wraps, so the overlay re-paginates
-# and the server moves back to the first caption page.
+# Changing any of these changes how text wraps, so the caption leader
+# re-paginates. The old pages stay on screen until the new report arrives, then
+# the server lands on the page containing the first words that were visible.
 SUBTITLE_LAYOUT_KEYS = ("font", "size", "widthPct", "marginX", "maxLines")
+# Background mode changes the box padding, which changes the usable text width.
+SUBTITLE_LAYOUT_EXTRA_KEYS = ("background.mode",)
 # Derived on every read, never persisted into Room.state.
-SUBTITLE_TRANSIENT_KEYS = ("subtitleView", "subtitleConnected")
+SUBTITLE_TRANSIENT_KEYS = (
+    "subtitleView", "subtitleConnected", "captionsOnScreen", "presentation",
+)
+# Internal bookkeeping persisted with the room but never shipped to clients.
+# The page cache survives restarts so Prev can land on a previous slide's last
+# page immediately; the anchor/pending target are only needed until the leader
+# reports the new page breaks.
+PUBLIC_STATE_STRIP_KEYS = (
+    "subtitleCache", "subtitleAnchor", "subtitlePendingTarget",
+)
+
+DISPLAY_MODES = ("full", "captions")
+DEFAULT_DISPLAY_MODE = "full"
+CAPTION_PENDING_NAV_MAX = 20
 
 # Who is currently connected to each room, so the Connect panel can tell the
 # operator whether the phone is actually talking to Proclaim.
@@ -182,6 +199,18 @@ SUBTITLE_TRANSIENT_KEYS = ("subtitleView", "subtitleConnected")
 # The lock guards a handful of dict operations.
 _PRESENCE_LOCK = threading.Lock()
 _PRESENCE = {}
+# Per-display metadata: {"room": code, "role": "display"|"subtitle",
+#                        "pinned": None|"full"|"captions",
+#                        "client": client_id}.
+# Insertion order is the leader election order. Only displays that currently
+# render captions (pinned captions, or unpinned while the room mode is
+# captions) can be caption-page leader.
+_DISPLAY_META = {}
+_META_LOCK = threading.Lock()
+# Navigation pressed while the caption leader has not reported the current
+# slide's page breaks yet. Deltas wait here instead of skipping pages/slides.
+_NAV_LOCK = threading.Lock()
+_NAV_PENDING = {}
 
 
 def _valid_size(value):
@@ -231,6 +260,99 @@ def rooms_with_controller():
         return sorted(
             code for code, entry in _PRESENCE.items() if entry.get("control")
         )
+
+
+def _display_meta_add(room_code, role, channel_name, pinned, client):
+    with _META_LOCK:
+        _DISPLAY_META[channel_name] = {
+            "room": room_code,
+            "role": role,
+            "pinned": pinned if pinned in DISPLAY_MODES else None,
+            "client": client or channel_name,
+        }
+
+
+def _display_meta_remove(channel_name):
+    with _META_LOCK:
+        return _DISPLAY_META.pop(channel_name, None)
+
+
+def _display_meta_for_room(room_code):
+    with _META_LOCK:
+        return [
+            (channel, dict(meta))
+            for channel, meta in _DISPLAY_META.items()
+            if meta.get("room") == room_code
+        ]
+
+
+def _room_channels(room_code):
+    """Every live consumer channel name in the room (all roles)."""
+    with _PRESENCE_LOCK:
+        entry = _PRESENCE.get(room_code) or {}
+        out = []
+        for role in ("control", "display", "subtitle"):
+            out.extend(entry.get(role, ()))
+        return out
+
+
+def _display_signature(state):
+    caps = _captions_displays(state)
+    leader_channel, leader_meta = _caption_leader(state)
+    return (
+        bool(caps),
+        len(caps),
+        leader_channel,
+        leader_meta.get("client") if leader_meta else None,
+    )
+
+
+def _captions_displays(state):
+    """Connected displays that are currently rendering captions.
+
+    Role "subtitle" (the legacy /ws/subtitle route) is always pinned to
+    captions. Unified displays use their ?mode= pin or, when unpinned, follow
+    the room's phone-selected displayMode.
+    """
+    mode = state.get("displayMode") or DEFAULT_DISPLAY_MODE
+    out = []
+    for channel, meta in _display_meta_for_room(state.get("room")):
+        effective = meta.get("pinned") or mode
+        if effective == "captions":
+            out.append((channel, meta))
+    return out
+
+
+def _caption_leader(state):
+    caps = _captions_displays(state)
+    if not caps:
+        return None, None
+    return caps[0]
+
+
+def _pending_nav_append(room_code, delta, limit=CAPTION_PENDING_NAV_MAX):
+    with _NAV_LOCK:
+        queue = _NAV_PENDING.setdefault(room_code, [])
+        if len(queue) < limit:
+            queue.append(delta)
+
+
+def _pending_nav_pop(room_code):
+    with _NAV_LOCK:
+        queue = _NAV_PENDING.get(room_code)
+        if not queue:
+            return None
+        return queue.pop(0)
+
+
+def _pending_nav_clear(room_code):
+    with _NAV_LOCK:
+        _NAV_PENDING.pop(room_code, None)
+
+
+def _pending_nav_count(room_code):
+    with _NAV_LOCK:
+        return len(_NAV_PENDING.get(room_code) or [])
 
 
 def normalize_background(bg):
@@ -367,12 +489,24 @@ def _merge_subtitle(out, src):
 def subtitle_slide(state):
     """The plain-text caption source for the current slide, or None.
 
-    Only songs and scripture produce captions today. The shape is deliberately
-    source-independent: another source can later feed (token, text, meta)
-    without changing the overlay's renderer.
+    Songs, scripture and typed announcements produce captions. Images and
+    countdowns have none, so the captions layer clears while Full still
+    renders them normally.
     """
     ct = state.get("contentType")
     c = state.get("content") or {}
+    if ct == "announcement":
+        title = (c.get("title") or "").strip()
+        body = c.get("body") or ""
+        text = body if body.strip() else title
+        return {
+            "token": "announcement:%s:0" % (state.get("itemId") or 0),
+            "source": "announcement",
+            "text": text,
+            "meta": {"title": title},
+        }
+    if ct not in ("song", "scripture"):
+        return None
     slides = c.get("slides") or []
     idx = state.get("slideIndex") or 0
     if idx < 0 or idx >= len(slides):
@@ -397,20 +531,78 @@ def subtitle_slide(state):
     return None
 
 
-def subtitle_view(state):
-    """The overlay-facing snapshot: current plain text, page and visibility."""
+def _pages_list(state):
+    pages = state.get("subtitlePages")
+    if not isinstance(pages, list):
+        return []
+    out = []
+    for item in pages:
+        if not isinstance(item, str):
+            return []
+        out.append(item)
+    return out
+
+
+def presentation_view(state):
+    """The single revisioned snapshot every screen and controller shares.
+
+    Contains the room mode, current slide identity, caption text/meta, the
+    authoritative caption page list and cursor, hidden/blank state, and which
+    connected client is the caption measurement leader.
+    """
     slide = subtitle_slide(state)
-    count = max(1, int(state.get("subtitlePageCount") or 1))
-    page = max(0, min(int(state.get("subtitlePage") or 0), count - 1))
+    token = slide["token"] if slide else None
+    pages = _pages_list(state)
+    count = len(pages) if pages else max(1, int(state.get("subtitlePageCount") or 1))
+    try:
+        page = int(state.get("subtitlePage") or 0)
+    except (TypeError, ValueError):
+        page = 0
+    page = max(0, min(page, count - 1))
     visible = bool(
         slide and slide["text"].strip()
         and not state.get("blank")
         and not state.get("subtitleHidden")
     )
+    caps = _captions_displays(state)
+    _leader_channel, leader_meta = _caption_leader(state)
     return {
+        "revision": int(state.get("revision") or 0),
+        "mode": state.get("displayMode") or DEFAULT_DISPLAY_MODE,
+        "blank": bool(state.get("blank")),
+        "hidden": bool(state.get("subtitleHidden")),
         "visible": visible,
+        "slide": {
+            "contentType": state.get("contentType"),
+            "itemId": state.get("itemId"),
+            "slideIndex": int(state.get("slideIndex") or 0),
+            "slideCount": int(state.get("slideCount") or 1),
+            "token": token,
+            "source": slide["source"] if slide else None,
+        },
+        "text": slide["text"] if slide else "",
+        "meta": copy.deepcopy(slide["meta"]) if slide else {},
         "page": page,
         "pageCount": count,
+        "pages": list(pages),
+        "pagesToken": state.get("subtitlePagesToken"),
+        "pagesLayoutRev": int(state.get("subtitlePagesLayoutRev") or 0),
+        "layoutRev": int(state.get("subtitleLayoutRev") or 0),
+        "captionsConnected": bool(caps),
+        "captionsCount": len(caps),
+        "captionsOnScreen": bool(visible and caps),
+        "captionLeaderId": leader_meta.get("client") if leader_meta else None,
+    }
+
+
+def subtitle_view(state):
+    """Legacy overlay-facing shape kept for compatibility with old callers."""
+    p = presentation_view(state)
+    slide = subtitle_slide(state)
+    return {
+        "visible": p["visible"],
+        "page": p["page"],
+        "pageCount": p["pageCount"],
         "token": slide["token"] if slide else None,
         "source": slide["source"] if slide else None,
         "text": slide["text"] if slide else "",
@@ -418,188 +610,468 @@ def subtitle_view(state):
     }
 
 
-def reset_subtitle_nav(state):
-    """Back to caption page 0 and visible after content or slide changes."""
-    state["subtitlePage"] = 0
-    state["subtitlePageCount"] = 1
+def public_state(state):
+    out = {
+        k: v for k, v in state.items()
+        if k not in SUBTITLE_TRANSIENT_KEYS and k not in PUBLIC_STATE_STRIP_KEYS
+    }
+    out["subtitlePages"] = _pages_list(state)
+    out["presentation"] = presentation_view(state)
+    out["subtitleView"] = subtitle_view(state)
+    out["subtitleConnected"] = bool(_captions_displays(state))
+    out["captionsOnScreen"] = out["presentation"]["captionsOnScreen"]
+    return out
+
+
+def bump_revision(state):
+    state["revision"] = int(state.get("revision") or 0) + 1
+
+
+def _pages_ready(state, slide=None):
+    if slide is None:
+        slide = subtitle_slide(state)
+    if not slide or not slide["text"].strip():
+        return False
+    pages = _pages_list(state)
+    return bool(
+        pages
+        and state.get("subtitlePagesToken") == slide["token"]
+        and int(state.get("subtitlePagesLayoutRev") or 0)
+        == int(state.get("subtitleLayoutRev") or 0)
+    )
+
+
+def _captions_on_screen(state):
+    if state.get("blank") or state.get("subtitleHidden"):
+        return False
+    slide = subtitle_slide(state)
+    if not slide or not slide["text"].strip():
+        return False
+    return bool(_captions_displays(state))
+
+
+def _current_page_anchor(state):
+    """The words at the start of the caption page currently on screen."""
+    pages = _pages_list(state)
+    if not pages:
+        return None
+    try:
+        page = int(state.get("subtitlePage") or 0)
+    except (TypeError, ValueError):
+        page = 0
+    page = max(0, min(page, len(pages) - 1))
+    words = (pages[page] or "").split()
+    return words or None
+
+
+def _find_anchor_page(pages, anchor):
+    """Which new page contains the first words that were on screen?
+
+    Pagination preserves word order, so the old page's leading words appear
+    in the concatenated new pages. Try the longest leading prefix first to
+    disambiguate repeated words, falling back to shorter prefixes when a new
+    break split the old first line/page.
+    """
+    if not anchor:
+        return None
+    flat = []
+    for page_idx, page in enumerate(pages):
+        for word in (page or "").split():
+            flat.append((word, page_idx))
+    if not flat:
+        return None
+    max_len = min(len(anchor), 12)
+    for length in range(max_len, 0, -1):
+        needle = anchor[:length]
+        for start in range(0, len(flat) - length + 1):
+            if [flat[j][0] for j in range(start, start + length)] == needle:
+                return flat[start][1]
+    return None
+
+
+def _sync_subtitle_page_count(state):
+    pages = _pages_list(state)
+    if pages:
+        state["subtitlePageCount"] = len(pages)
+    else:
+        try:
+            count = max(1, int(state.get("subtitlePageCount") or 1))
+        except (TypeError, ValueError):
+            count = 1
+        state["subtitlePageCount"] = count
+    try:
+        page = int(state.get("subtitlePage") or 0)
+    except (TypeError, ValueError):
+        page = 0
+    state["subtitlePage"] = max(0, min(page, state["subtitlePageCount"] - 1))
+
+
+def reset_subtitle_nav(state, target="first"):
+    """Reset caption navigation after content or slide changes.
+
+    Hidden resets to visible, matching the existing Hide/Show behaviour. When
+    the target slide's pages are already in the cache under the current layout
+    revision they are restored (landing on the last page for Prev); otherwise
+    the leader will report them and the server applies ``target`` then.
+    """
     state["subtitleHidden"] = False
+    state["subtitleAnchor"] = None
+    layout_rev = int(state.get("subtitleLayoutRev") or 0)
+    slide = subtitle_slide(state)
+    token = slide["token"] if slide else None
+    cache = state.get("subtitleCache")
+    if not isinstance(cache, dict):
+        cache = {}
+    entry = cache.get(token) if token else None
+    if slide and slide["text"].strip():
+        if (isinstance(entry, dict)
+                and int(entry.get("layoutRev") or 0) == layout_rev
+                and isinstance(entry.get("pages"), list) and entry["pages"]):
+            pages = [str(p) for p in entry["pages"]]
+            state["subtitlePages"] = pages
+            state["subtitlePagesToken"] = token
+            state["subtitlePagesLayoutRev"] = layout_rev
+            state["subtitlePageCount"] = len(pages)
+            state["subtitlePage"] = 0 if target != "last" else len(pages) - 1
+            state["subtitlePendingTarget"] = None
+        else:
+            state["subtitlePages"] = []
+            state["subtitlePagesToken"] = None
+            state["subtitlePagesLayoutRev"] = layout_rev
+            state["subtitlePageCount"] = 1
+            state["subtitlePage"] = 0
+            state["subtitlePendingTarget"] = "last" if target == "last" else "first"
+    else:
+        state["subtitlePages"] = []
+        state["subtitlePagesToken"] = None
+        state["subtitlePagesLayoutRev"] = layout_rev
+        state["subtitlePageCount"] = 1
+        state["subtitlePage"] = 0
+        state["subtitlePendingTarget"] = None
 
 
 class RoomConsumer(AsyncJsonWebsocketConsumer):
     def __init__(self, *args, **kwargs):
         # The controller connects on a separate route (/ws/control/<room>/) so
         # the Connect panel can show "phone connected". Displays keep using
-        # /ws/room/<room>/, so existing display URLs are unaffected and the
-        # message protocol is unchanged.
+        # /ws/room/<room>/; the legacy /ws/subtitle/<room>/ route is an alias
+        # for a display pinned to captions. Every route joins the same room
+        # group and receives the same revisioned snapshot.
         self.role = kwargs.pop("role", "display")
         super().__init__(*args, **kwargs)
 
     async def connect(self):
         self.room_code = self.scope["url_route"]["kwargs"]["room_code"]
         self.group = f"room_{self.room_code}"
-        self.subtitle_group = f"subtitle_{self.room_code}"
-        # The subtitle overlay only needs the subtitle feed, so it is kept out
-        # of the room group entirely. Controllers and displays are unchanged.
+        params = parse_qs((self.scope.get("query_string") or b"").decode("utf-8", "ignore"))
+        client = (params.get("client") or [None])[0]
+        mode = (params.get("mode") or [None])[0]
+        pinned = None
         if self.role == "subtitle":
-            await self.channel_layer.group_add(self.subtitle_group, self.channel_name)
-        else:
-            await self.channel_layer.group_add(self.group, self.channel_name)
+            pinned = "captions"
+        elif self.role == "display" and mode in DISPLAY_MODES:
+            pinned = mode
+        self.client_id = client or self.channel_name
+
+        existing = _room_channels(self.room_code)
+        state_before = await self.get_room_state()
+        had_display = self.role in ("display", "subtitle")
+        sig_before = _display_signature(state_before) if had_display else None
+
+        await self.channel_layer.group_add(self.group, self.channel_name)
         await self.accept()
         _presence_add(self.room_code, self.role, self.channel_name)
-        # Send current state on connect (reconnection / late display / late operator).
-        # The snapshot carries the build stamp so a client running stale JS can
-        # prompt a refresh (see module docstring).
+        if had_display:
+            _display_meta_add(self.room_code, self.role, self.channel_name, pinned, self.client_id)
+
         state = await self.get_room_state()
-        await self.send_json({"type": "state", "state": state, "build": build_stamp()})
-        if self.role == "subtitle":
-            await self._broadcast_presence_to_room()
+        sig_changed = had_display and _display_signature(state) != sig_before
+        if sig_changed:
+            bump_revision(state)
+            await self.save_room_state(state)
+
+        await self.send_json(self._state_payload(state, include_build=True))
+
+        # Existing screens/controllers need the new captions connection and
+        # leader identity. The joining client already got the same snapshot in
+        # its state message above, so this is delivered to the others only,
+        # and only when the captions presence/leader actually changed.
+        if had_display and existing and sig_changed:
+            p = presentation_view(state)
+            payload = {
+                "type": "presentation",
+                "presentation": p,
+                "revision": p["revision"],
+            }
+            for channel in existing:
+                if channel != self.channel_name:
+                    await self.channel_layer.send(
+                        channel, {"type": "room.message", "payload": payload}
+                    )
 
     async def disconnect(self, close_code):
+        had_display = self.role in ("display", "subtitle")
+        old_sig = None
+        if had_display:
+            try:
+                state_before = await self.get_room_state()
+                old_sig = _display_signature(state_before)
+            except Exception:
+                old_sig = None
+
         _presence_remove(self.room_code, self.role, self.channel_name)
-        if self.role == "subtitle":
-            await self.channel_layer.group_discard(self.subtitle_group, self.channel_name)
-            await self._broadcast_presence_to_room()
-        else:
-            await self.channel_layer.group_discard(self.group, self.channel_name)
+        if had_display:
+            _display_meta_remove(self.channel_name)
+        await self.channel_layer.group_discard(self.group, self.channel_name)
+
+        if not had_display:
+            return
+        try:
+            state_after = await self.get_room_state()
+        except Exception:
+            return
+        new_sig = _display_signature(state_after)
+        remaining = _room_channels(self.room_code)
+        if new_sig != old_sig:
+            bump_revision(state_after)
+            await self.save_room_state(state_after)
+        if remaining and new_sig != old_sig:
+            p = presentation_view(state_after)
+            payload = {
+                "type": "presentation",
+                "presentation": p,
+                "revision": p["revision"],
+            }
+            for channel in remaining:
+                if channel != self.channel_name:
+                    await self.channel_layer.send(
+                        channel, {"type": "room.message", "payload": payload}
+                    )
 
     async def receive_json(self, data):
         msg_type = data.get("type")
         if msg_type == "get_state":
             state = await self.get_room_state()
-            await self.send_json({"type": "state", "state": state})
+            await self.send_json(self._state_payload(state))
         elif msg_type == "subtitle_pages":
             await self.handle_subtitle_pages(data)
         elif msg_type == "command":
             await self.handle_command(data.get("command", {}))
 
-    def _subtitle_connected(self):
-        return presence(self.room_code).get("subtitle", 0) > 0
-
-    async def _broadcast_presence_to_room(self):
-        await self.broadcast_payload({
-            "type": "subtitle_presence",
-            "connected": self._subtitle_connected(),
-            "count": presence(self.room_code).get("subtitle", 0),
-        })
-
-    async def broadcast_subtitle(self, payload):
-        await self.channel_layer.group_send(
-            self.subtitle_group,
-            {"type": "room.message", "payload": payload},
-        )
-
-    async def _notify_subtitle_view(self, state):
-        if not self._subtitle_connected():
-            return
-        await self.broadcast_subtitle({"type": "subtitle_view", "view": subtitle_view(state)})
-
-    async def _notify_subtitle_page(self, state):
-        if not self._subtitle_connected():
-            return
+    def _state_payload(self, state, include_build=False):
+        pub = public_state(state)
         payload = {
-            "type": "subtitle_page",
-            "page": int(state.get("subtitlePage") or 0),
-            "pageCount": max(1, int(state.get("subtitlePageCount") or 1)),
+            "type": "state",
+            "state": pub,
+            "presentation": pub["presentation"],
+            "revision": pub["presentation"]["revision"],
         }
-        await self.broadcast_payload(payload)
-        await self.broadcast_subtitle(payload)
+        if include_build:
+            payload["build"] = build_stamp()
+        return payload
 
-    async def _notify_subtitle_hidden(self, state):
-        if not self._subtitle_connected():
-            return
-        await self.broadcast_payload({
-            "type": "subtitle_hidden",
-            "hidden": bool(state.get("subtitleHidden")),
-        })
+    async def _apply_caption_delta(self, state, delta, allow_queue=True):
+        """Apply one Next/Prev under caption-first rules.
 
-    async def _subtitle_step(self, state, delta):
-        """Move one caption page inside the current slide, if allowed.
-
-        Only steps when an overlay is connected and the caption is actually
-        visible. At the first/last page this returns False so the normal
-        slide navigation runs; without an overlay the legacy path is exact.
+        Returns (kind, slide_changed) where kind is page / slide / queued / noop.
         """
-        if not self._subtitle_connected():
-            return False
-        if state.get("blank") or state.get("subtitleHidden"):
-            return False
-        if not subtitle_slide(state):
-            return False
-        count = max(1, int(state.get("subtitlePageCount") or 1))
-        page = max(0, min(int(state.get("subtitlePage") or 0), count - 1))
-        new_page = page + delta
-        if new_page < 0 or new_page >= count:
-            return False
-        state["subtitlePage"] = new_page
-        await self.save_room_state(state)
-        await self._notify_subtitle_view(state)
-        await self._notify_subtitle_page(state)
-        return True
+        if not _pages_ready(state):
+            if allow_queue:
+                _pending_nav_append(self.room_code, delta)
+                return "queued", False
+            return "queued", False
+        pages = _pages_list(state)
+        count = max(1, len(pages))
+        try:
+            page = int(state.get("subtitlePage") or 0)
+        except (TypeError, ValueError):
+            page = 0
+        page = max(0, min(page, count - 1))
+        if delta > 0 and page < count - 1:
+            state["subtitlePage"] = page + 1
+            return "page", False
+        if delta < 0 and page > 0:
+            state["subtitlePage"] = page - 1
+            return "page", False
+        target = "last" if delta < 0 else "first"
+        if await self._step(state, delta):
+            reset_subtitle_nav(state, target)
+            return "slide", True
+        return "noop", False
 
     async def handle_subtitle_pages(self, data):
-        """The overlay reports how many caption pages it measured."""
-        if self.role != "subtitle":
+        """The elected caption leader reports the current slide's pages."""
+        if self.role not in ("display", "subtitle"):
             return
         state = await self.get_room_state()
+        leader_channel, _ = _caption_leader(state)
+        if leader_channel != self.channel_name:
+            return
         slide = subtitle_slide(state)
         if not slide or data.get("token") != slide["token"]:
             return
-        try:
-            count = int(data.get("count", 1))
-        except (TypeError, ValueError):
+        layout_rev = int(state.get("subtitleLayoutRev") or 0)
+        raw_layout = data.get("layoutRev")
+        if raw_layout is None:
+            # Legacy /ws/subtitle clients only sent token + count.
+            sent_layout_rev = layout_rev
+        else:
+            try:
+                sent_layout_rev = int(raw_layout)
+            except (TypeError, ValueError):
+                return
+        if sent_layout_rev != layout_rev:
             return
-        count = max(1, min(count, 50))
-        page = max(0, int(state.get("subtitlePage") or 0))
-        new_page = min(page, count - 1)
-        if state.get("subtitlePageCount") == count and new_page == page:
-            return
-        state["subtitlePageCount"] = count
+
+        raw_pages = data.get("pages")
+        if raw_pages is None and "count" in data:
+            try:
+                count = int(data.get("count"))
+            except (TypeError, ValueError):
+                return
+            if count < 1 or count > 500:
+                return
+            words = (slide["text"] or "").split()
+            pages = []
+            if count == 1:
+                pages = [slide["text"] or ""]
+            elif not words:
+                pages = [""] * count
+            else:
+                per = max(1, (len(words) + count - 1) // count)
+                for i in range(count):
+                    pages.append(" ".join(words[i * per:(i + 1) * per]))
+            if any(not isinstance(p, str) for p in pages):
+                return
+        else:
+            if not isinstance(raw_pages, list) or len(raw_pages) > 500:
+                return
+            if any(not isinstance(p, str) for p in raw_pages):
+                return
+            pages = list(raw_pages) or [""]
+
+        token = slide["token"]
+        old_page = int(state.get("subtitlePage") or 0)
+        old_pages = _pages_list(state)
+        old_pages_token = state.get("subtitlePagesToken")
+        old_layout = state.get("subtitlePagesLayoutRev")
+        old_anchor = state.get("subtitleAnchor")
+        old_target = state.get("subtitlePendingTarget")
+        old_hidden = state.get("subtitleHidden")
+        old_page_count = state.get("subtitlePageCount")
+
+        cache = state.get("subtitleCache")
+        if not isinstance(cache, dict):
+            cache = {}
+            state["subtitleCache"] = cache
+        cache[token] = {"pages": list(pages), "layoutRev": layout_rev}
+        if len(cache) > 200:
+            for key in list(cache.keys())[: len(cache) - 200]:
+                cache.pop(key, None)
+
+        if old_anchor:
+            found = _find_anchor_page(pages, old_anchor)
+            new_page = found if found is not None else min(max(0, old_page), len(pages) - 1)
+        elif old_target == "last":
+            new_page = len(pages) - 1
+        elif old_target == "first":
+            new_page = 0
+        else:
+            new_page = min(max(0, old_page), len(pages) - 1)
+
+        state["subtitlePages"] = list(pages)
+        state["subtitlePagesToken"] = token
+        state["subtitlePagesLayoutRev"] = layout_rev
+        state["subtitlePageCount"] = len(pages)
         state["subtitlePage"] = new_page
+        state["subtitleAnchor"] = None
+        state["subtitlePendingTarget"] = None
+
+        slide_changed = False
+        while _pending_nav_count(self.room_code):
+            if not _captions_on_screen(state) or not _pages_ready(state):
+                break
+            delta = _pending_nav_pop(self.room_code)
+            if delta is None:
+                break
+            kind, moved = await self._apply_caption_delta(state, delta, allow_queue=False)
+            if moved:
+                slide_changed = True
+            if kind == "slide" and not _pages_ready(state) and _pending_nav_count(self.room_code):
+                break
+
+        changed = (
+            old_page != state.get("subtitlePage")
+            or old_pages != state.get("subtitlePages")
+            or old_pages_token != state.get("subtitlePagesToken")
+            or old_layout != state.get("subtitlePagesLayoutRev")
+            or old_anchor != state.get("subtitleAnchor")
+            or old_target != state.get("subtitlePendingTarget")
+            or old_hidden != state.get("subtitleHidden")
+            or old_page_count != state.get("subtitlePageCount")
+            or slide_changed
+        )
+        if not changed:
+            return
+        bump_revision(state)
         await self.save_room_state(state)
-        await self._notify_subtitle_page(state)
-        if new_page != page:
-            await self._notify_subtitle_view(state)
+        if slide_changed:
+            await self.broadcast_slide(state)
+        else:
+            await self.broadcast_page(state)
 
     async def handle_command(self, cmd):
         action = cmd.get("action")
         state = await self.get_room_state()
 
-        if action == "next":
-            if await self._subtitle_step(state, +1):
-                pass
-            elif await self._step(state, +1):
-                reset_subtitle_nav(state)
+        if action == "next" or action == "prev":
+            delta = 1 if action == "next" else -1
+            if _captions_on_screen(state):
+                if not _pages_ready(state):
+                    _pending_nav_append(self.room_code, delta)
+                    return
+                kind, moved = await self._apply_caption_delta(state, delta, allow_queue=False)
+                if kind in ("noop", "queued"):
+                    return
+                bump_revision(state)
                 await self.save_room_state(state)
-                await self.broadcast_slide(state)
-                await self._notify_subtitle_view(state)
-                await self._notify_subtitle_page(state)
-                await self._notify_subtitle_hidden(state)
-        elif action == "prev":
-            if await self._subtitle_step(state, -1):
-                pass
-            elif await self._step(state, -1):
-                reset_subtitle_nav(state)
-                await self.save_room_state(state)
-                await self.broadcast_slide(state)
-                await self._notify_subtitle_view(state)
-                await self._notify_subtitle_page(state)
-                await self._notify_subtitle_hidden(state)
+                if moved:
+                    await self.broadcast_slide(state)
+                elif kind == "page":
+                    await self.broadcast_page(state)
+                else:
+                    await self.broadcast_presentation(state)
+            else:
+                if await self._step(state, delta):
+                    _pending_nav_clear(self.room_code)
+                    reset_subtitle_nav(state, "first")
+                    bump_revision(state)
+                    await self.save_room_state(state)
+                    await self.broadcast_slide(state)
         elif action == "next_item":
             qi = int(state.get("queueIndex", -1))
             if qi >= 0 and await self._goto_queue(state, qi + 1):
+                _pending_nav_clear(self.room_code)
+                bump_revision(state)
                 await self.save_room_state(state)
                 await self.broadcast_full(state)
         elif action == "prev_item":
             qi = int(state.get("queueIndex", -1))
             if qi >= 0 and await self._goto_queue(state, qi - 1):
+                _pending_nav_clear(self.room_code)
+                bump_revision(state)
                 await self.save_room_state(state)
                 await self.broadcast_full(state)
         elif action == "next_chapter":
             if await self._cross_scripture(state, +1):
+                _pending_nav_clear(self.room_code)
+                bump_revision(state)
                 await self.save_room_state(state)
                 await self.broadcast_full(state)
         elif action == "prev_chapter":
             if await self._cross_scripture(state, -1):
+                _pending_nav_clear(self.room_code)
+                bump_revision(state)
                 await self.save_room_state(state)
                 await self.broadcast_full(state)
         elif action == "goto_slide":
@@ -607,17 +1079,16 @@ class RoomConsumer(AsyncJsonWebsocketConsumer):
             old_idx = state.get("slideIndex") or 0
             state["slideIndex"] = max(0, min(idx, max(0, state.get("slideCount", 1) - 1)))
             if state["slideIndex"] != old_idx:
-                reset_subtitle_nav(state)
+                _pending_nav_clear(self.room_code)
+                reset_subtitle_nav(state, "first")
+            bump_revision(state)
             await self.save_room_state(state)
             await self.broadcast_slide(state)
-            await self._notify_subtitle_view(state)
-            await self._notify_subtitle_page(state)
-            await self._notify_subtitle_hidden(state)
         elif action == "blank":
             state["blank"] = bool(cmd.get("blank", True))
+            bump_revision(state)
             await self.save_room_state(state)
-            await self.broadcast_payload({"type": "blank", "blank": state["blank"]})
-            await self._notify_subtitle_view(state)
+            await self.broadcast_payload({"type": "blank", "blank": state["blank"]}, state)
         elif action == "stop_countdown":
             state["countdown"] = None
             state["contentType"] = None
@@ -625,7 +1096,9 @@ class RoomConsumer(AsyncJsonWebsocketConsumer):
             state["itemId"] = None
             state["slideIndex"] = 0
             state["slideCount"] = 1
-            reset_subtitle_nav(state)
+            _pending_nav_clear(self.room_code)
+            reset_subtitle_nav(state, "first")
+            bump_revision(state)
             await self.save_room_state(state)
             await self.broadcast_full(state)
         elif action == "clear":
@@ -637,54 +1110,73 @@ class RoomConsumer(AsyncJsonWebsocketConsumer):
             state["countdown"] = None
             state["blank"] = False
             state["queueIndex"] = -1
-            reset_subtitle_nav(state)
+            _pending_nav_clear(self.room_code)
+            reset_subtitle_nav(state, "first")
+            bump_revision(state)
             await self.save_room_state(state)
             await self.broadcast_full(state)
         elif action == "goto_queue":
             if await self._goto_queue(state, int(cmd.get("index", 0))):
+                _pending_nav_clear(self.room_code)
+                bump_revision(state)
                 await self.save_room_state(state)
                 await self.broadcast_full(state)
         elif action == "present_song":
             await self._present_song(state, int(cmd.get("id", 0)))
+            _pending_nav_clear(self.room_code)
+            bump_revision(state)
             await self.save_room_state(state)
             await self.broadcast_full(state)
         elif action == "present_scripture":
             ok, err = await self._present_scripture(state, cmd)
             if ok:
+                _pending_nav_clear(self.room_code)
+                bump_revision(state)
                 await self.save_room_state(state)
                 await self.broadcast_full(state)
             else:
-                # Invalid input: never broadcast; tell only the sender.
                 await self.send_json({"type": "error", "message": err})
         elif action == "present_announcement":
             await self._present_announcement(state, int(cmd.get("id", 0)))
+            _pending_nav_clear(self.room_code)
+            bump_revision(state)
             await self.save_room_state(state)
             await self.broadcast_full(state)
         elif action == "present_image":
             await self._present_image(state, int(cmd.get("id", 0)))
+            _pending_nav_clear(self.room_code)
+            bump_revision(state)
             await self.save_room_state(state)
             await self.broadcast_full(state)
         elif action == "present_countdown":
             self._present_countdown(state, cmd)
+            _pending_nav_clear(self.room_code)
+            bump_revision(state)
             await self.save_room_state(state)
             await self.broadcast_full(state)
         elif action == "set_style":
             self._set_style(state, cmd.get("styles", {}))
+            bump_revision(state)
             await self.save_room_state(state)
-            await self.broadcast_payload({"type": "style_change", "styles": state["styles"]})
+            await self.broadcast_payload(
+                {"type": "style_change", "styles": state["styles"]}, state)
         elif action == "set_subtitle":
             before = state.get("subtitle") or {}
-            state["subtitle"] = normalize_subtitle(cmd.get("subtitle", {}), before)
-            layout_changed = any(
-                before.get(k) != state["subtitle"].get(k) for k in SUBTITLE_LAYOUT_KEYS
+            new_sub = normalize_subtitle(cmd.get("subtitle", {}), before)
+            old_bg = (before.get("background") or {}).get("mode")
+            new_bg = new_sub["background"]["mode"]
+            layout_changed = (
+                any(before.get(k) != new_sub.get(k) for k in SUBTITLE_LAYOUT_KEYS)
+                or old_bg != new_bg
             )
             if layout_changed:
-                state["subtitlePage"] = 0
-                state["subtitlePageCount"] = 1
+                anchor = _current_page_anchor(state)
+                if anchor:
+                    state["subtitleAnchor"] = anchor
+                state["subtitleLayoutRev"] = int(state.get("subtitleLayoutRev") or 0) + 1
+            state["subtitle"] = new_sub
+            bump_revision(state)
             await self.save_room_state(state)
-            # Style updates are applied live by the overlay without replaying
-            # the entrance animation; the layout reset travels in the same
-            # message so a re-paginate never flashes.
             payload = {
                 "type": "subtitle_style_change",
                 "subtitle": state["subtitle"],
@@ -692,18 +1184,29 @@ class RoomConsumer(AsyncJsonWebsocketConsumer):
                 "pageCount": max(1, int(state.get("subtitlePageCount") or 1)),
                 "layoutChanged": layout_changed,
             }
-            await self.broadcast_payload(payload)
-            if self._subtitle_connected():
-                await self.broadcast_subtitle(payload)
+            await self.broadcast_payload(payload, state)
         elif action == "hide_subtitle":
-            state["subtitleHidden"] = bool(cmd.get("hidden", True))
+            hidden = bool(cmd.get("hidden", True))
+            state["subtitleHidden"] = hidden
+            if hidden:
+                _pending_nav_clear(self.room_code)
+            bump_revision(state)
             await self.save_room_state(state)
-            await self._notify_subtitle_view(state)
-            await self._notify_subtitle_hidden(state)
+            await self.broadcast_payload(
+                {"type": "subtitle_hidden", "hidden": hidden}, state)
+        elif action == "set_display_mode":
+            mode = cmd.get("mode")
+            if mode in DISPLAY_MODES and mode != state.get("displayMode"):
+                state["displayMode"] = mode
+                _pending_nav_clear(self.room_code)
+                bump_revision(state)
+                await self.save_room_state(state)
+                await self.broadcast_payload(
+                    {"type": "display_mode_change", "mode": mode}, state)
         elif action == "set_translation":
             if self._set_translation(state, cmd.get("translation")):
+                bump_revision(state)
                 await self.save_room_state(state)
-                # Full snapshot only: the currently shown slide is untouched.
                 await self.broadcast_full(state)
             else:
                 await self.send_json({"type": "error", "message": "Unknown translation."})
@@ -730,32 +1233,15 @@ class RoomConsumer(AsyncJsonWebsocketConsumer):
             "countdown": None,
             "blank": False,
         })
-        reset_subtitle_nav(state)
+        reset_subtitle_nav(state, "first")
         return True
 
     async def _present_scripture(self, state, cmd):
-        """Present scripture. cmd is either a dict ({book, chapter[, verse]}
-        or {reference: "John 3:16"}) or a plain reference string.
-
-        The chapter is the load unit and the verse is the navigation unit:
-        the whole chapter is loaded as one-slide-per-verse and slideIndex
-        points at verse-1, so Prev/Next walk the chapter within it. Crossing
-        into the adjacent chapter is done explicitly with the next_chapter /
-        prev_chapter commands (never by plain next/prev).
-
-        An optional "translation" key overrides the room's stored translation
-        for this presentation; otherwise the room's active translation is
-        used (default King James Version). Returns (ok, error_message). On
-        failure nothing is broadcast and the caller forwards the message to
-        the operator's socket only.
-        """
         from .scripture import canonicalize, chapter_slides, translation_id
         canon_input = cmd.get("reference") if isinstance(cmd, dict) and cmd.get("reference") else cmd
         canon = canonicalize(canon_input)
         if not canon:
             return False, "Could not parse that scripture reference."
-        # Explicit translation wins; otherwise the room's stored translation
-        # (default King James Version).
         explicit = translation_id(cmd.get("translation") if isinstance(cmd, dict) else None)
         translation = explicit or state.get("translation") or DEFAULT_TRANSLATION_ID
         slides = chapter_slides(canon["book"], canon["chapter"], translation)
@@ -781,7 +1267,7 @@ class RoomConsumer(AsyncJsonWebsocketConsumer):
             "blank": False,
             "translation": translation,
         })
-        reset_subtitle_nav(state)
+        reset_subtitle_nav(state, "first")
         return True, None
 
     async def _present_announcement(self, state, ann_id):
@@ -797,7 +1283,7 @@ class RoomConsumer(AsyncJsonWebsocketConsumer):
             "countdown": None,
             "blank": False,
         })
-        reset_subtitle_nav(state)
+        reset_subtitle_nav(state, "first")
         return True
 
     async def _present_image(self, state, img_id):
@@ -812,8 +1298,6 @@ class RoomConsumer(AsyncJsonWebsocketConsumer):
                 "url": img.file.url,
                 "title": img.title,
                 "fit": img.fit_value(),
-                # The display never blurs at runtime; the pre-blurred strong
-                # variant is the backdrop for the default "blur" fit.
                 "backdrop": img.variant_url("strong"),
             },
             "slideIndex": 0,
@@ -821,7 +1305,7 @@ class RoomConsumer(AsyncJsonWebsocketConsumer):
             "countdown": None,
             "blank": False,
         })
-        reset_subtitle_nav(state)
+        reset_subtitle_nav(state, "first")
         return True
 
     def _present_countdown(self, state, cmd):
@@ -836,11 +1320,10 @@ class RoomConsumer(AsyncJsonWebsocketConsumer):
             "countdown": {"endTime": int(time.time() * 1000) + seconds * 1000, "title": title},
             "blank": False,
         })
-        reset_subtitle_nav(state)
+        reset_subtitle_nav(state, "first")
         return True
 
     def _set_style(self, state, styles):
-        """Merge a validated styles update into the room state."""
         cur = state.setdefault("styles", dict(DEFAULT_STYLES))
         if styles.get("font") in STYLE_FONTS:
             cur["font"] = styles["font"]
@@ -857,9 +1340,6 @@ class RoomConsumer(AsyncJsonWebsocketConsumer):
 
     @staticmethod
     def _apply_optional_style(cur, field, raw):
-        """Validate one optional text-style field. A null/empty value clears
-        the stored override so the CSS default shows again; anything invalid
-        is ignored silently."""
         if field in ("textColor", "referenceColor"):
             if raw is None or raw == "":
                 cur.pop(field, None)
@@ -886,8 +1366,6 @@ class RoomConsumer(AsyncJsonWebsocketConsumer):
             cur.pop("shadow", None)
 
     def _set_translation(self, state, value):
-        """Set the room's active scripture translation. Returns False (and
-        changes nothing) for an unknown identifier."""
         from .scripture import translation_id
         tid = translation_id(value)
         if not tid:
@@ -919,14 +1397,6 @@ class RoomConsumer(AsyncJsonWebsocketConsumer):
         return False
 
     async def _step(self, state, delta):
-        """Move one slide within the current item only.
-
-        Returns True when the position actually moved (a minimal
-        slide_change should be broadcast); at the item's first or last
-        slide it is a strict no-op — the state is untouched and nothing is
-        saved or broadcast. Item navigation belongs to next_item / prev_item
-        and chapter navigation to next_chapter / prev_chapter.
-        """
         count = max(1, state.get("slideCount", 1))
         idx = int(state.get("slideIndex", 0)) + delta
         if 0 <= idx < count:
@@ -935,9 +1405,6 @@ class RoomConsumer(AsyncJsonWebsocketConsumer):
         return False
 
     async def _cross_scripture(self, state, delta):
-        """Cross into the adjacent chapter. Driven only by the explicit
-        chapter buttons (next_chapter / prev_chapter) — plain next/prev
-        never auto-advance a chapter."""
         from .scripture import adjacent_chapter, chapter_slides, resolve_translation
         content = state.get("content") or {}
         book = content.get("book")
@@ -961,7 +1428,7 @@ class RoomConsumer(AsyncJsonWebsocketConsumer):
         state["itemId"] = None
         state["slideIndex"] = 0 if delta > 0 else len(slides) - 1
         state["slideCount"] = len(slides)
-        reset_subtitle_nav(state)
+        reset_subtitle_nav(state, "first")
         return True
 
     # --- persistence helpers ---
@@ -985,24 +1452,55 @@ class RoomConsumer(AsyncJsonWebsocketConsumer):
         st.setdefault("styles", dict(DEFAULT_STYLES))
         st.setdefault("translation", DEFAULT_TRANSLATION_ID)
         st.setdefault("queueIndex", -1)
-        # Subtitle settings and navigation are a separate slice of room
-        # state; defaults are merged on every read so old rooms upgrade
-        # without a migration.
+        try:
+            st["revision"] = max(0, int(st.get("revision") or 0))
+        except (TypeError, ValueError):
+            st["revision"] = 0
+        if st.get("displayMode") not in DISPLAY_MODES:
+            st["displayMode"] = DEFAULT_DISPLAY_MODE
         st["subtitle"] = normalize_subtitle(
             st.get("subtitle") if isinstance(st.get("subtitle"), dict) else {}, None
         )
         try:
+            st["subtitleLayoutRev"] = max(0, int(st.get("subtitleLayoutRev") or 0))
+        except (TypeError, ValueError):
+            st["subtitleLayoutRev"] = 0
+        pages = st.get("subtitlePages")
+        if not isinstance(pages, list) or any(not isinstance(p, str) for p in pages):
+            pages = []
+        st["subtitlePages"] = pages
+        token = st.get("subtitlePagesToken")
+        st["subtitlePagesToken"] = token if isinstance(token, str) else None
+        try:
+            st["subtitlePagesLayoutRev"] = max(0, int(st.get("subtitlePagesLayoutRev") or 0))
+        except (TypeError, ValueError):
+            st["subtitlePagesLayoutRev"] = 0
+        cache = st.get("subtitleCache")
+        if not isinstance(cache, dict):
+            cache = {}
+        st["subtitleCache"] = cache
+        anchor = st.get("subtitleAnchor")
+        if isinstance(anchor, list):
+            anchor = [w for w in anchor if isinstance(w, str)]
+        else:
+            anchor = None
+        st["subtitleAnchor"] = anchor or None
+        target = st.get("subtitlePendingTarget")
+        st["subtitlePendingTarget"] = target if target in ("first", "last") else None
+        try:
             st["subtitlePage"] = max(0, int(st.get("subtitlePage") or 0))
         except (TypeError, ValueError):
             st["subtitlePage"] = 0
-        try:
-            st["subtitlePageCount"] = max(1, int(st.get("subtitlePageCount") or 1))
-        except (TypeError, ValueError):
-            st["subtitlePageCount"] = 1
+        if pages:
+            count = len(pages)
+        else:
+            try:
+                count = max(1, int(st.get("subtitlePageCount") or 1))
+            except (TypeError, ValueError):
+                count = 1
+        st["subtitlePageCount"] = max(1, count)
         st["subtitlePage"] = min(st["subtitlePage"], st["subtitlePageCount"] - 1)
         st["subtitleHidden"] = bool(st.get("subtitleHidden"))
-        st["subtitleView"] = subtitle_view(st)
-        st["subtitleConnected"] = self._subtitle_connected()
         return st
 
     async def save_room_state(self, state):
@@ -1013,22 +1511,36 @@ class RoomConsumer(AsyncJsonWebsocketConsumer):
     # --- broadcasts ---
 
     async def broadcast_full(self, state):
-        state["subtitleView"] = subtitle_view(state)
-        state["subtitleConnected"] = self._subtitle_connected()
-        await self.broadcast_payload({"type": "state", "state": state})
-        if self._subtitle_connected():
-            await self.broadcast_subtitle({"type": "subtitle_view", "view": state["subtitleView"]})
+        await self.broadcast_payload(self._state_payload(state), state)
 
     async def broadcast_slide(self, state):
-        await self.broadcast_payload({
+        payload = {
             "type": "slide_change",
             "contentType": state.get("contentType"),
             "itemId": state.get("itemId"),
             "slideIndex": state.get("slideIndex", 0),
             "slideCount": state.get("slideCount", 1),
-        })
+        }
+        await self.broadcast_payload(payload, state)
 
-    async def broadcast_payload(self, payload):
+    async def broadcast_presentation(self, state):
+        await self.broadcast_payload({"type": "presentation"}, state)
+
+    async def broadcast_page(self, state):
+        pages = _pages_list(state)
+        await self.broadcast_payload({
+            "type": "subtitle_page",
+            "page": int(state.get("subtitlePage") or 0),
+            "pageCount": max(1, len(pages) if pages else int(state.get("subtitlePageCount") or 1)),
+            "pages": list(pages),
+        }, state)
+
+    async def broadcast_payload(self, payload, state=None):
+        payload = dict(payload)
+        if state is not None:
+            p = presentation_view(state)
+            payload["presentation"] = p
+            payload["revision"] = p["revision"]
         await self.channel_layer.group_send(
             self.group,
             {"type": "room.message", "payload": payload},

@@ -75,24 +75,37 @@ def display_page(request, room_code):
     display_bg = request.GET.get("bg", "room").strip().lower()
     if display_bg not in DISPLAY_BG_CHOICES:
         display_bg = "room"
+    # ?mode=full|?mode=captions pins this browser to one layer so the phone's
+    # Full/Captions switch cannot change it. Without ?mode= the page follows
+    # the room's live mode.
+    mode_pin = request.GET.get("mode", "").strip().lower()
+    if mode_pin not in ("full", "captions"):
+        mode_pin = ""
     return render(request, "presentation/display.html", {
         "room_code": room_code,
         "host": _host(request),
         "display_bg": display_bg,
+        "display_mode_pin": mode_pin,
+        "display_alias": False,
     })
 
 
 def subtitle_display_page(request):
-    """Transparent lower-third overlay for OBS/vMix browser sources.
+    """Backwards-compatible alias pinned to captions.
 
-    Separate page from the full-screen display so both can run at once and
-    follow the same live slide. The room comes from ?room= (default CHURCH1).
+    The unified /display/<ROOM> page handles both layers now; this route keeps
+    the old ?room= bookmarks and OBS/vMix browser-source URLs working and pins
+    them to the transparent captions layer. The room comes from ?room=
+    (default CHURCH1).
     """
     room_code = (request.GET.get("room") or "CHURCH1").strip() or "CHURCH1"
     Room.objects.get_or_create(code=room_code)
-    return render(request, "presentation/subtitle.html", {
+    return render(request, "presentation/display.html", {
         "room_code": room_code,
         "host": _host(request),
+        "display_bg": "room",
+        "display_mode_pin": "captions",
+        "display_alias": True,
     })
 
 

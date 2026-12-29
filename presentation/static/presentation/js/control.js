@@ -13,6 +13,7 @@
   var ROOM_CODE = window.ROOM_CODE;
   var ws = null;
   var state = null;
+  var lastRevision = -1;
   var activeTab = "queue";
   var queue = [];
   var previewCountdownTimer = null;
@@ -84,6 +85,41 @@
     return proto + "//" + location.host + "/ws/control/" + ROOM_CODE + "/";
   }
 
+  // --- Revisioned presentation snapshot ---
+  // Every room broadcast carries the same server snapshot. Older revisions
+  // are ignored so a slow message can never rewind the phone's position.
+  function applyPresentation(p) {
+    if (!state || !p || typeof p !== "object") return false;
+    var rev = typeof p.revision === "number" ? p.revision : 0;
+    if (rev < lastRevision) return false;
+    lastRevision = rev;
+    state.presentation = p;
+    state.revision = rev;
+    state.displayMode = p.mode || state.displayMode || "full";
+    state.blank = !!p.blank;
+    state.subtitleHidden = !!p.hidden;
+    state.subtitleConnected = !!p.captionsConnected;
+    state.captionsOnScreen = !!p.captionsOnScreen;
+    state.subtitlePages = p.pages || [];
+    state.subtitlePagesToken = p.pagesToken || null;
+    state.subtitlePage = p.page || 0;
+    state.subtitlePageCount = p.pageCount || 1;
+    if (p.slide) {
+      state.slideIndex = p.slide.slideIndex;
+      state.slideCount = p.slide.slideCount;
+    }
+    return true;
+  }
+
+  function renderDisplayMode() {
+    var mode = (state && state.displayMode) || "full";
+    document.querySelectorAll("[data-display-mode]").forEach(function (b) {
+      var on = b.getAttribute("data-display-mode") === mode;
+      b.classList.toggle("active", on);
+      b.setAttribute("aria-pressed", on ? "true" : "false");
+    });
+  }
+
   function connect() {
     ws = new WebSocket(wsUrl());
     ws.onopen = function () {
@@ -94,7 +130,14 @@
       try {
         var msg = JSON.parse(ev.data);
         if (msg.type === "state") {
-          state = msg.state;
+          var incoming = msg.presentation ||
+            (msg.state && msg.state.presentation) || null;
+          if (incoming && typeof incoming.revision === "number" &&
+              incoming.revision < lastRevision) {
+            return; // never rewind to a stale snapshot
+          }
+          state = msg.state || {};
+          if (incoming) applyPresentation(incoming);
           checkBuild(msg);
           renderAll();
           if (activeTab === "subtitles") {
@@ -103,47 +146,55 @@
             if (subPending) onSubtitleStateChanged();
             else renderSubtitles();
           }
-        } else if (msg.type === "slide_change") {
-          if (!state) { send({ type: "get_state" }); return; }
-          state.slideIndex = msg.slideIndex;
-          state.slideCount = msg.slideCount;
-          // New slide/verse: caption page resets until the overlay measures.
-          state.subtitlePage = 0;
-          state.subtitlePageCount = 1;
-          state.subtitleHidden = false;
+          return;
+        }
+        if (msg.type === "error") {
+          showToast(msg.message || "Something went wrong.");
+          return;
+        }
+        if (!state) { send({ type: "get_state" }); return; }
+        if (msg.presentation && !applyPresentation(msg.presentation)) return;
+
+        if (msg.type === "slide_change") {
+          if (state.contentType !== msg.contentType || state.itemId !== msg.itemId) {
+            send({ type: "get_state" });
+            return;
+          }
+          if (!msg.presentation) {
+            state.slideIndex = msg.slideIndex;
+            state.slideCount = msg.slideCount;
+            state.subtitlePage = 0;
+            state.subtitlePageCount = 1;
+            state.subtitleHidden = false;
+          }
           renderAll();
           onSubtitleStateChanged();
         } else if (msg.type === "blank") {
-          if (!state) return;
-          state.blank = msg.blank;
+          if (!msg.presentation) state.blank = msg.blank;
           renderAll();
           onSubtitleStateChanged();
         } else if (msg.type === "style_change") {
-          if (!state) return;
           state.styles = msg.styles;
           renderAll();
-        } else if (msg.type === "subtitle_presence") {
-          if (!state) return;
-          state.subtitleConnected = !!msg.connected;
-          if (typeof msg.count === "number") state.subtitleCount = msg.count;
-          renderNavState();
-          onSubtitleStateChanged();
         } else if (msg.type === "subtitle_page") {
-          if (!state) return;
-          state.subtitlePage = msg.page || 0;
-          state.subtitlePageCount = msg.pageCount || 1;
+          if (!msg.presentation) {
+            state.subtitlePage = msg.page || 0;
+            state.subtitlePageCount = msg.pageCount || 1;
+            state.subtitlePages = msg.pages || state.subtitlePages || [];
+          }
           renderNavState();
           onSubtitleStateChanged();
         } else if (msg.type === "subtitle_hidden") {
-          if (!state) return;
-          state.subtitleHidden = !!msg.hidden;
+          if (!msg.presentation) state.subtitleHidden = !!msg.hidden;
           renderNavState();
           onSubtitleStateChanged();
         } else if (msg.type === "subtitle_style_change") {
-          if (!state) return;
           state.subtitle = msg.subtitle;
-          if (typeof msg.page === "number") state.subtitlePage = msg.page;
-          if (typeof msg.pageCount === "number") state.subtitlePageCount = msg.pageCount;
+          if (!msg.presentation) {
+            if (typeof msg.page === "number") state.subtitlePage = msg.page;
+            if (typeof msg.pageCount === "number") state.subtitlePageCount = msg.pageCount;
+          }
+          renderDisplayMode();
           if (activeTab === "subtitles") {
             if (!subPending) {
               subDraft = cloneSubtitle(stateSubtitle());
@@ -153,8 +204,14 @@
             paintSubtitleIndicator();
           }
           renderNavState();
-        } else if (msg.type === "error") {
-          showToast(msg.message || "Something went wrong.");
+        } else if (msg.type === "display_mode_change") {
+          if (!msg.presentation) state.displayMode = msg.mode;
+          renderDisplayMode();
+          renderAll();
+          onSubtitleStateChanged();
+        } else if (msg.type === "presentation") {
+          renderAll();
+          onSubtitleStateChanged();
         }
       } catch (e) {}
     };
@@ -217,6 +274,7 @@
   // --- Preview rendering ---
   function renderAll() {
     syncTranslationFromState();
+    renderDisplayMode();
     renderPreview();
     renderPeek();
     renderSlideStrip();
@@ -631,9 +689,13 @@
     var count = state.slideCount || (hasSlides ? state.content.slides.length : 0);
     var subActive = subtitleSteppingActive();
     var subPage = state.subtitlePage || 0;
-    var subCount = state.subtitlePageCount || 1;
-    var subCanPrev = subActive && subPage > 0;
-    var subCanNext = subActive && subCount > 1 && subPage < subCount - 1;
+    var subCount = Math.max(1, state.subtitlePageCount || 1);
+    // Captions on screen: Prev on the first caption page goes to the LAST
+    // page of the previous slide, and Next on the last page advances the
+    // slide. Both directions stay enabled while that is possible.
+    var subCanPrev = subActive && (subPage > 0 || idx > 0);
+    var subCanNext = subActive &&
+      (subPage < subCount - 1 || (count > 1 && idx < count - 1));
     setDim(prevBtn, !(subCanPrev || (hasSlides && idx > 0)));
     setDim(nextBtn, !(subCanNext || (hasSlides && count > 1 && idx < count - 1)));
     var hint = el("navHint");
@@ -2357,8 +2419,11 @@
   function subtitleHasSource() {
     if (!state) return false;
     var ct = state.contentType;
-    if (ct !== "song" && ct !== "scripture") return false;
     var c = state.content || {};
+    if (ct === "announcement") {
+      return !!(String(c.body || "").trim() || String(c.title || "").trim());
+    }
+    if (ct !== "song" && ct !== "scripture") return false;
     var slides = c.slides || [];
     var idx = state.slideIndex || 0;
     var slide = slides[idx] || slides[0];
@@ -2373,6 +2438,15 @@
   function subtitleSample() {
     if (state && subtitleHasSource()) {
       var c = state.content || {};
+      if (state.contentType === "announcement") {
+        var title = String(c.title || "").trim();
+        var body = c.body || "";
+        return {
+          text: String(body).trim() ? body : title,
+          source: "announcement",
+          meta: { title: title }
+        };
+      }
       var slides = c.slides || [];
       var idx = state.slideIndex || 0;
       var slide = slides[idx] || slides[0] || {};
@@ -2501,8 +2575,9 @@
         '<div class="cc-sub-preview__tag">Preview over sample video</div>' +
       "</div></div>" +
       '<div class="cc-warn" id="subOfflineWarn" style="display:none">' +
-        "No subtitle overlay connected. Open /display/subtitle?room=" + esc(ROOM_CODE) +
-        " as a Browser source in OBS or vMix (transparent background).</div>" +
+        "No captions display connected. Open /display/" + esc(ROOM_CODE) +
+        "?mode=captions (or the old /display/subtitle?room=" + esc(ROOM_CODE) +
+        " alias) as a Browser source in OBS or vMix.</div>" +
       '<button type="button" class="cc-btn cc-btn--danger cc-btn--block" id="subHideBtn">Hide caption</button>' +
       '<div class="cc-field" style="margin-top:14px"><label>Font</label>' +
         '<select class="cc-input" id="subFont">' + fontOptions + "</select></div>" +
@@ -2759,7 +2834,9 @@
 
     var metaText = "";
     if (sample.source === "scripture" && st.showReference) metaText = sample.meta.reference || "";
-    else if (sample.source === "song" && st.showTitle) metaText = sample.meta.title || "";
+    else if ((sample.source === "song" || sample.source === "announcement") && st.showTitle) {
+      metaText = sample.meta.title || "";
+    }
     if (metaText) {
       metaEl.textContent = metaText;
       metaEl.hidden = false;
@@ -2829,6 +2906,17 @@
 
   document.querySelectorAll(".cc-tab").forEach(function (t) {
     t.onclick = function () { switchTab(t.dataset.tab); };
+  });
+
+  // --- Full / Captions switch ---
+  document.querySelectorAll("[data-display-mode]").forEach(function (btn) {
+    btn.onclick = function () {
+      var mode = btn.getAttribute("data-display-mode");
+      if (!state) return;
+      state.displayMode = mode;
+      renderDisplayMode();
+      cmd("set_display_mode", { mode: mode });
+    };
   });
 
   // --- Nav button handlers ---

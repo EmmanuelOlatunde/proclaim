@@ -30,6 +30,16 @@
     </span>
     <span class="cc-top__title" id="liveTitle">—</span>
   </div>
+  <!-- Room display mode: switches every unpinned /display/<ROOM> screen
+       between the full wall presentation and the caption layers live,
+       without reloading or losing the current slide / caption position. -->
+  <div class="cc-modebar" role="group" aria-label="Display mode">
+    <span class="cc-modebar__label">Display</span>
+    <div class="cc-mode" id="displayMode">
+      <button type="button" class="cc-mode__btn" data-display-mode="full" aria-pressed="false">Full</button>
+      <button type="button" class="cc-mode__btn" data-display-mode="captions" aria-pressed="false">Captions</button>
+    </div>
+  </div>
 
   <!-- Live preview. Tap anywhere on this box to collapse/expand it;
        collapsed reclaims ~230px of panel space mid-service. -->

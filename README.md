@@ -384,6 +384,56 @@ unparseable — a bad value must never be able to paint the wall unreadable.
 
 ---
 
+## Captions overlay (OBS / vMix)
+
+`/display/<ROOM>` is one unified display page with two layers:
+
+- **Full** — the original opaque full-screen presentation, unchanged.
+- **Captions** — a transparent lower-third for an OBS/vMix Browser source. Proclaim
+  never captures or plays video; the compositor supplies the picture underneath.
+
+The phone's **Full / Captions** switch at the top of `/control` changes every
+unpinned `/display/<ROOM>` screen live, without a reload and without losing the current
+slide or caption page. Add `?mode=full` or `?mode=captions` to pin one browser so it
+ignores the phone switch; the hall screen and stream overlay can therefore show
+different layers at the same time:
+
+```
+http://LAPTOP-IP:3000/display/CHURCH1                 # follows the phone switch
+http://LAPTOP-IP:3000/display/CHURCH1?mode=full       # pinned to Full
+http://LAPTOP-IP:3000/display/CHURCH1?mode=captions   # pinned to Captions
+http://LAPTOP-IP:3000/display/subtitle?room=CHURCH1   # old alias, still pinned to Captions
+```
+
+The legacy `/ws/subtitle/<ROOM>/` socket stays compatible and joins the same room feed
+as a display pinned to captions.
+
+Captions cover songs, scripture and typed announcements (the announcement body is the
+caption text, with the title as metadata; an empty body falls back to the title). Images
+and countdowns render normally in Full and clear the captions layer.
+
+Every live control is in the phone's **Subtitles** tab, separate from the projector's
+Style settings: font, large text size slider with +/− steps, left/centre/right
+alignment, top/middle/bottom position (default bottom), width up to edge-to-edge, side
+and bottom margins, max lines per caption, text colour, outline, shadow, background
+none/box/full bar with colour and opacity, show/hide song title and Bible reference,
+transition none/fade/slide up with speed, and Hide captions.
+
+Pagination measures rendered lines inside a fixed 1920×1080 reference stage that is
+scaled to fit the browser source, so window size never changes page breaks. It waits
+for fonts to load, never shrinks, clips or splits words, and preserves Yoruba tone
+marks and under-dots. Only one captions-active screen (the server-elected leader)
+measures and reports page breaks; previews and other screens display the server's
+authoritative pages. On a layout change the old pages stay on screen until the new
+pages arrive, then the display stays on the page containing the first words that were
+previously visible. Advancing is manual only: when captions are on screen, Next/Prev
+step caption pages first and then slides; Prev from a slide's first caption page goes
+to the last caption page of the previous slide. Full always shows whole slides and never
+caption pages. All screens receive the same revisioned snapshot, ignore older
+revisions and auto-reconnect. AI captions / speech-to-text remain excluded and on hold.
+
+---
+
 ## Firewall
 
 The server listens on `0.0.0.0:3000` (all interfaces) — bound to every adapter on purpose, so
@@ -419,7 +469,7 @@ Do NOT expose Proclaim to the public Internet — it is LAN-only by design.
 .venv/bin/python manage.py test presentation
 ```
 
-214 tests covering: scripture parsing (multi-word/numbered books, all translations),
+250 tests covering: scripture parsing (multi-word/numbered books, all translations),
 plain-text/ChordPro song import, the two-hymnal import, song search, safe image deletion,
 corrupt state/ref_data recovery (a bad cell degrades to defaults instead of bricking
 the room), build-stamp staleness detection (pages embed the stamp, the connect snapshot
@@ -444,6 +494,11 @@ Newer coverage worth knowing about:
 - **Packaging** — required hidden imports, the `nvx` exclusion, and `segno`/`psutil` are
   declared in the spec and in both install scripts. These are cheap string assertions that
   catch the worst class of regression: a dependency or asset silently unbundled.
+- **Unified display + captions** — mode switching mid-song/mid-verse/mid-announcement,
+  pinned `?mode=` screens and the legacy alias, leader-only page reporting, revisioned
+  snapshots, announcement captions, Prev-to-last-page and rapid Next/Prev queueing without
+  skipped slides, fixed 1920×1080 long-verse and Yoruba hymn pagination, old-page retention
+  on layout changes and first-words page anchoring.
 
 > Static assets are read through the `staticfiles` finder rather than fetched over HTTP,
 > because the test runner does not serve `/static/` (that is a DEBUG-only, live-server

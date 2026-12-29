@@ -1,10 +1,10 @@
 {% load versioned_static %}
 <!DOCTYPE html>
-<html lang="en">
+<html lang="en" class="full-mode">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Display — {{ room_code }}</title>
+<title>{% if display_alias %}Subtitles{% else %}Display{% endif %} — {{ room_code }}</title>
 <!-- Build stamp; compared against the connect snapshot's "build" key so a
      long-open display can flag that it is running old code (display.js). -->
 <meta name="proclaim-build" content="{% buildver %}">
@@ -13,8 +13,12 @@
      here, before display.css, which only owns the frame. -->
 <link rel="stylesheet" href="{% staticver 'presentation/css/presentation.css' %}">
 <link rel="stylesheet" href="{% staticver 'presentation/css/display.css' %}">
+<!-- Captions layer styles are scoped to .captions-mode / .captions-layer so
+     loading them never changes the Full display's opaque frame. -->
+<link rel="stylesheet" href="{% staticver 'presentation/css/subtitle.css' %}">
 </head>
-<body>
+<body class="full-mode">
+<!-- FULL layer: the original wall presentation, unchanged. -->
 <div id="display">
   <div class="d-stage" id="stage">
     <div class="d-content" id="content">
@@ -22,6 +26,26 @@
     </div>
   </div>
 </div>
+
+<!-- CAPTIONS layer: transparent lower third. A fixed 1920x1080 reference
+     stage is scaled to fit the viewport, so window size never changes page
+     breaks. -->
+<div id="captionLayer" class="captions-layer" aria-hidden="true">
+  <div class="s-viewport">
+    <div class="s-stage" id="captionStage" data-valign="bottom" data-anim="fade" data-bg="box">
+      <div class="s-wrap" id="captionWrap">
+        <div class="s-box" id="captionBox">
+          <div class="s-meta" id="captionMeta" hidden></div>
+          <div class="s-text" id="captionText"></div>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- Unscaled off-screen width probe (design pixels at 1920x1080). -->
+<div class="s-text s-probe" id="subtitleProbe" aria-hidden="true"></div>
+
 <!-- Stale-build hint (display.js): bottom-left, never over the centred text
      block. The wall is NEVER reloaded automatically — the operator reloads
      this window at a safe moment. Hidden unless genuinely stale. -->
@@ -32,9 +56,14 @@
 // dedicated vMix overlay browser is kept transparent while the room the
 // congregation watches stays normal: /display/CHURCH1?bg=transparent
 window.DISPLAY_BG = "{{ display_bg|default:'room' }}";
+// "" follows the phone's Full/Captions switch; "full" or "captions" pins
+// this browser so the phone switch cannot change it.
+window.DISPLAY_MODE_PIN = "{{ display_mode_pin|default:'' }}";
+window.DISPLAY_ALIAS = {% if display_alias %}true{% else %}false{% endif %};
 window.ROOM_CODE = "{{ room_code }}";
 window.HOST = "{{ host }}";
 </script>
+<script src="{% staticver 'presentation/js/subtitle-paginate.js' %}"></script>
 <script src="{% staticver 'presentation/js/display.js' %}"></script>
 </body>
 </html>

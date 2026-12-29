@@ -119,9 +119,9 @@
               Copy link
             </button>
             <button type="button" class="cc-copy"
-                    data-copy="http://127.0.0.1:{{ network.port }}/display/subtitle?room={{ room.code }}"
-                    aria-label="Copy transparent subtitle overlay link for {{ room.code }}">
-              Copy subtitle link
+                    data-copy="http://127.0.0.1:{{ network.port }}/display/{{ room.code }}?mode=captions"
+                    aria-label="Copy transparent captions overlay link for {{ room.code }}">
+              Copy captions link
             </button>
           </div>
         {% empty %}
@@ -134,10 +134,13 @@
       </form>
       <div class="cc-index__hint" style="margin-top:10px">
         Copy link copies the <code>127.0.0.1</code> address, which is what a vMix
-        browser source on this laptop should use. Copy subtitle link copies the
-        transparent caption overlay for OBS or vMix:
-        <code>/display/subtitle?room=CHURCH1</code>. The existing
-        <code>/display/CHURCH1?bg=transparent</code> full-screen overlay still works too.
+        browser source on this laptop should use. Open
+        <code>/display/CHURCH1</code> for the unified display: the phone's
+        Full / Captions switch changes it live. Copy captions link copies a
+        transparent caption overlay pinned to captions for OBS or vMix:
+        <code>/display/CHURCH1?mode=captions</code>. The old
+        <code>/display/subtitle?room=CHURCH1</code> alias and
+        <code>/display/CHURCH1?bg=transparent</code> still work too.
       </div>
     </div>
   </div>

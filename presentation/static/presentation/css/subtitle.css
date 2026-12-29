@@ -1,17 +1,23 @@
 /* ============================================================
-   Proclaim — Subtitle Mode overlay (/display/subtitle?room=ROOM)
+   Proclaim — Captions layer (unified /display/<ROOM>)
    ------------------------------------------------------------
-   A lower-third caption layer for OBS/vMix browser sources. The
-   page itself is always fully transparent: the compositor puts
-   live camera video behind it. Nothing in this file paints the
-   canvas, and only the caption's own optional box/bar has a
-   background.
+   A lower-third caption layer over /display/<ROOM>?mode=captions
+   (or the legacy /display/subtitle?room=ROOM alias) for OBS/vMix
+   browser sources.
 
-   Geometry is expressed in 1920x1080 design pixels scaled by
-   --s-unit (one design pixel at the current viewport).
+   Everything here is scoped to .captions-mode / .captions-layer so
+   the Full display's opaque frame and typography are untouched when
+   this stylesheet is loaded on the unified page.
+
+   Pagination happens inside a FIXED 1920x1080 reference stage in
+   design pixels; .s-viewport scales that stage with --s-scale to
+   fit the actual screen. Window size therefore never changes page
+   breaks, and all geometry is stated once at 1920x1080 design size.
    ============================================================ */
 
-html, body {
+/* Transparent capture surface only while captions mode is active. */
+html.captions-mode,
+html.captions-mode body {
   margin: 0;
   padding: 0;
   width: 100%;
@@ -23,10 +29,36 @@ html, body {
   -webkit-user-select: none;
 }
 
-.s-stage {
+html.captions-mode #display { display: none !important; }
+html.full-mode .captions-layer { display: none !important; }
+html.captions-mode .captions-layer { display: block; }
+
+.captions-layer {
   position: fixed;
   inset: 0;
+  z-index: 5;
+  overflow: hidden;
+  background: transparent;
+  pointer-events: none;
+}
+
+.s-viewport {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  background: transparent;
+}
+
+/* Fixed 1920x1080 reference stage, scaled to fit the viewport. */
+.s-stage {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: 1920px;
+  height: 1080px;
   box-sizing: border-box;
+  transform: translate(-50%, -50%) scale(var(--s-scale, 1));
+  transform-origin: center center;
   display: flex;
   flex-direction: column;
   align-items: center;
@@ -62,7 +94,7 @@ html, body {
   background: transparent;
   text-align: var(--s-align, center);
   opacity: 0;
-  transform: translateY(calc(40 * var(--s-unit, 1px)));
+  transform: translateY(40px);
   transition: opacity var(--s-speed, 300ms) ease, transform var(--s-speed, 300ms) ease;
   will-change: opacity, transform;
 }
@@ -77,6 +109,7 @@ html, body {
 }
 
 .s-stage[data-anim="none"] .s-box {
+  transform: none;
   transition: none;
 }
 
@@ -89,9 +122,9 @@ html, body {
   display: inline-block;
   width: auto;
   max-width: 100%;
-  padding: calc(10 * var(--s-unit, 1px)) calc(24 * var(--s-unit, 1px));
+  padding: 10px 24px;
   background: var(--s-bg, transparent);
-  border-radius: calc(10 * var(--s-unit, 1px));
+  border-radius: 10px;
 }
 
 /* Full-width bar across the caption width; width 100% + zero side margin
@@ -99,7 +132,7 @@ html, body {
 .s-stage[data-bg="bar"] .s-box {
   display: block;
   width: 100%;
-  padding: calc(12 * var(--s-unit, 1px)) calc(24 * var(--s-unit, 1px));
+  padding: 12px 24px;
   background: var(--s-bg, transparent);
 }
 
@@ -113,7 +146,7 @@ html, body {
   font-weight: 700;
   letter-spacing: 0.06em;
   text-transform: uppercase;
-  margin-bottom: calc(6 * var(--s-unit, 1px));
+  margin-bottom: 6px;
   color: var(--s-color, #ffffff);
   text-shadow: var(--s-text-shadow, none);
   white-space: pre;
@@ -135,6 +168,8 @@ html, body {
   white-space: pre;
 }
 
+/* Unscaled measurement probe: lives outside .s-stage so getBoundingClientRect()
+   reports design pixels at 1920x1080 regardless of viewport scale. */
 .s-probe {
   position: absolute;
   left: -99999px;
@@ -148,4 +183,5 @@ html, body {
   pointer-events: none;
   white-space: pre;
   text-align: left;
+  z-index: -1;
 }
