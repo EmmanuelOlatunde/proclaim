@@ -45,7 +45,8 @@ jobs:
                   files.sort()
                   for name in files:
                       path = os.path.join(root, name)
-                      z.write(path, path.replace("\\", "/"))
+                      arcname = os.path.relpath(path, "dist").replace("\\", "/")
+                      z.write(path, arcname)
 
           with zipfile.ZipFile("Proclaim.zip") as z:
               names = set(z.namelist())
