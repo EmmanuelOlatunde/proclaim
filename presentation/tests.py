@@ -3331,6 +3331,57 @@ class SubtitleModeTests(django.test.TransactionTestCase):
         await display.disconnect()
         await control.disconnect()
 
+    async def test_subtitle_bold_toggle_repaginates_and_persists(self):
+        song_id, display, control, subtitle, _, _ = await self._open_all()
+        await self._present(control, display, subtitle, song_id)
+        await control.send_json_to({"type": "get_state"})
+        pres = (await control.receive_json_from())["presentation"]
+        old_layout = pres["layoutRev"]
+
+        await control.send_json_to({"type": "command", "command": {
+            "action": "set_subtitle", "subtitle": {"bold": False}}})
+        for sock in (subtitle, display, control):
+            msg = await sock.receive_json_from()
+            self.assertEqual(msg["type"], "subtitle_style_change")
+            self.assertFalse(msg["subtitle"]["bold"])
+            self.assertTrue(msg["layoutChanged"])
+            self.assertGreater(msg["presentation"]["layoutRev"], old_layout)
+
+        room = await sync_to_async(Room.objects.get)(code=ROOM_CODE)
+        persisted = json.loads(room.state)
+        self.assertFalse(persisted["subtitle"]["bold"])
+
+        await subtitle.disconnect()
+        await display.disconnect()
+        await control.disconnect()
+
+    async def test_meta_and_vertical_settings_repaginate(self):
+        song_id, display, control, subtitle, _, _ = await self._open_all()
+        await self._present(control, display, subtitle, song_id)
+        await control.send_json_to({"type": "get_state"})
+        old_layout = (await control.receive_json_from())["presentation"]["layoutRev"]
+
+        for change in ({"showTitle": False}, {"showReference": False},
+                       {"vAlign": "top"}, {"marginBottom": 120}):
+            await control.send_json_to({"type": "command", "command": {
+                "action": "set_subtitle", "subtitle": change}})
+            next_layout = None
+            for sock in (subtitle, display, control):
+                msg = await sock.receive_json_from()
+                self.assertEqual(msg["type"], "subtitle_style_change")
+                self.assertTrue(msg["layoutChanged"],
+                                f"{change} did not trigger repagination")
+                if next_layout is None:
+                    next_layout = msg["presentation"]["layoutRev"]
+                else:
+                    self.assertEqual(msg["presentation"]["layoutRev"], next_layout)
+            self.assertGreater(next_layout, old_layout)
+            old_layout = next_layout
+
+        await subtitle.disconnect()
+        await display.disconnect()
+        await control.disconnect()
+
     async def test_overlay_reconnect_gets_fresh_snapshot_after_drop(self):
         song_id, display, control, subtitle, _, _ = await self._open_all()
         await self._present(control, display, subtitle, song_id)
@@ -3808,6 +3859,12 @@ class SubtitleSettingsValidationTests(django.test.SimpleTestCase):
         self.assertEqual(out["background"]["opacity"], 0.56)
         self.assertEqual(out["animation"]["speedMs"], 1200)
 
+    def test_bold_defaults_on_and_only_accepts_booleans(self):
+        self.assertTrue(DEFAULT_SUBTITLE["bold"])
+        self.assertFalse(normalize_subtitle({"bold": False})["bold"])
+        self.assertTrue(normalize_subtitle({"bold": "no"})["bold"])
+        self.assertTrue(normalize_subtitle({"bold": 0})["bold"])
+
     def test_non_numeric_and_bad_colors_are_ignored(self):
         out = normalize_subtitle({
             "size": True, "widthPct": "50", "textColor": "white",
@@ -3837,7 +3894,9 @@ class SubtitlePageTests(django.test.TestCase):
         self.assertIn("presentation/css/fonts.css", html)
         self.assertIn("presentation/css/presentation.css", html)
         self.assertIn('window.DISPLAY_MODE_PIN = "captions"', html)
-        self.assertIn("window.DISPLAY_ALIAS = true", html)
+        self.assertIn('window.DISPLAY_INITIAL_MODE = "captions"', html)
+        self.assertIn('<html lang="en" class="captions-mode">', html)
+        self.assertIn('window.DISPLAY_ALIAS = true', html)
         self.assertIn(f'window.ROOM_CODE = "{ROOM_CODE}"', html)
         self.assertTrue(Room.objects.filter(code=ROOM_CODE).exists())
 
@@ -3846,12 +3905,28 @@ class SubtitlePageTests(django.test.TestCase):
         html = r.content.decode()
         self.assertEqual(r.status_code, 200)
         self.assertIn('window.DISPLAY_MODE_PIN = "captions"', html)
+        self.assertIn('window.DISPLAY_INITIAL_MODE = "captions"', html)
+        self.assertIn('<html lang="en" class="captions-mode">', html)
         self.assertIn("window.DISPLAY_ALIAS = false", html)
         self.assertIn("presentation/js/display.js", html)
         r = self.client.get(f"/display/{ROOM_CODE}?mode=bogus")
         self.assertIn('window.DISPLAY_MODE_PIN = ""', r.content.decode())
         r = self.client.get(f"/display/{ROOM_CODE}?mode=full")
         self.assertIn('window.DISPLAY_MODE_PIN = "full"', r.content.decode())
+        self.assertIn('<html lang="en" class="full-mode">', r.content.decode())
+
+    def test_unpinned_display_starts_in_saved_room_mode_without_full_flash(self):
+        room, _ = Room.objects.get_or_create(code=ROOM_CODE)
+        room.set_state({"displayMode": "captions"})
+        r = self.client.get(f"/display/{ROOM_CODE}")
+        html = r.content.decode()
+        self.assertIn('<html lang="en" class="captions-mode">', html)
+        self.assertIn('<body class="captions-mode">', html)
+        self.assertIn('window.DISPLAY_INITIAL_MODE = "captions"', html)
+        room.set_state({"displayMode": "full"})
+        html = self.client.get(f"/display/{ROOM_CODE}").content.decode()
+        self.assertIn('<html lang="en" class="full-mode">', html)
+        self.assertIn('window.DISPLAY_INITIAL_MODE = "full"', html)
 
     def test_unified_display_assets_are_local_and_reconnect(self):
         root = settings.STATICFILES_DIRS[0]
@@ -3873,8 +3948,10 @@ class SubtitlePageTests(django.test.TestCase):
         self.assertIn("REF_W = 1920", js)
         self.assertIn("REF_H = 1080", js)
         self.assertIn("fontsReady", js)
+        self.assertIn("fitMaxLines", js)
         self.assertIn("subtitle_pages", js)
         self.assertIn("layoutRev: layoutRev", js)
+        self.assertIn("--s-weight", css)
         # Full display frame still uses the shared presentation typography.
         self.assertIn("--d-page-bg", stage)
         for body in (js, css):
@@ -3887,6 +3964,8 @@ class SubtitlePageTests(django.test.TestCase):
         self.assertIn('data-display-mode="captions"', html)
         cjs = (settings.STATICFILES_DIRS[0] / "presentation/js/control.js").read_text()
         self.assertIn("set_display_mode", cjs)
+        self.assertIn("subBold", cjs)
+        self.assertIn("subEdge", cjs)
         self.assertNotIn('"subtitle_pages"', cjs)
         self.assertNotIn("'subtitle_pages'", cjs)
 
@@ -4002,6 +4081,33 @@ const text = "short exceptionallylongword tail";
 const pages = P.paginate(text, { maxLines: 1, fitsLine: s => s.length <= 10 });
 const lines = pages.join("\n").split("\n");
 if (!lines.includes("exceptionallylongword")) throw new Error("long word was split: " + JSON.stringify(pages));
+""")
+
+    def test_vertical_fit_caps_lines_at_large_size_and_bottom_margin(self):
+        self._run(r"""
+const P = require(process.argv[1]);
+const base = {
+  size: 160, maxLines: 6, vAlign: "bottom", marginBottom: 400,
+  background: { mode: "bar" }
+};
+// 1080 - 400 bottom margin leaves 680px; 160px lines are 200px tall with
+// 24px bar padding, so 3 lines fit (624px) and 4 lines would clip (824px).
+const plain = P.fitMaxLines(base, false, 1080);
+if (plain !== 3) throw new Error("expected 3 lines vertically, got " + plain);
+const withMeta = P.fitMaxLines(base, true, 1080);
+if (withMeta !== 2) throw new Error("expected 2 lines with meta, got " + withMeta);
+// Requesting fewer lines than physically fit keeps the operator's limit.
+const capped = P.fitMaxLines({
+  size: 64, maxLines: 2, vAlign: "bottom", marginBottom: 60,
+  background: { mode: "box" }
+}, false, 1080);
+if (capped !== 2) throw new Error("maxLines was not respected: " + capped);
+// Middle/top positions do not subtract the bottom margin.
+const top = P.fitMaxLines({
+  size: 160, maxLines: 6, vAlign: "top", marginBottom: 400,
+  background: { mode: "none" }
+}, false, 1080);
+if (top !== 5) throw new Error("expected 5 lines at top, got " + top);
 """)
 
     def _run_reference_stage_pagination(self, text_js, max_lines):

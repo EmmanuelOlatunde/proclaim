@@ -69,7 +69,7 @@ def control_page(request):
 
 
 def display_page(request, room_code):
-    Room.objects.get_or_create(code=room_code)
+    room, _ = Room.objects.get_or_create(code=room_code)
     # ?bg= pins this browser's frame independently of the room, so a dedicated
     # vMix overlay browser can stay transparent while the room itself is normal.
     display_bg = request.GET.get("bg", "room").strip().lower()
@@ -81,11 +81,15 @@ def display_page(request, room_code):
     mode_pin = request.GET.get("mode", "").strip().lower()
     if mode_pin not in ("full", "captions"):
         mode_pin = ""
+    saved_mode = room.get_state().get("displayMode")
+    if saved_mode not in ("full", "captions"):
+        saved_mode = "full"
     return render(request, "presentation/display.html", {
         "room_code": room_code,
         "host": _host(request),
         "display_bg": display_bg,
         "display_mode_pin": mode_pin,
+        "display_initial_mode": mode_pin or saved_mode,
         "display_alias": False,
     })
 
@@ -105,6 +109,7 @@ def subtitle_display_page(request):
         "host": _host(request),
         "display_bg": "room",
         "display_mode_pin": "captions",
+        "display_initial_mode": "captions",
         "display_alias": True,
     })
 

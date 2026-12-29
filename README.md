@@ -413,17 +413,20 @@ caption text, with the title as metadata; an empty body falls back to the title)
 and countdowns render normally in Full and clear the captions layer.
 
 Every live control is in the phone's **Subtitles** tab, separate from the projector's
-Style settings: font, large text size slider with +/− steps, left/centre/right
-alignment, top/middle/bottom position (default bottom), width up to edge-to-edge, side
-and bottom margins, max lines per caption, text colour, outline, shadow, background
-none/box/full bar with colour and opacity, show/hide song title and Bible reference,
-transition none/fade/slide up with speed, and Hide captions.
+Style settings: font, large text size slider with +/− steps, text colour, bold, outline,
+shadow, left/centre/right alignment, top/middle/bottom position (default bottom), width
+up to edge-to-edge with a one-tap Edge-to-edge preset (100% width, 0 side margin), side
+and bottom margins, max lines per caption, background none/box/full bar with colour and
+opacity, show/hide song title and Bible reference, transition none/fade/slide up with
+speed, and Hide captions.
 
 Pagination measures rendered lines inside a fixed 1920×1080 reference stage that is
 scaled to fit the browser source, so window size never changes page breaks. It waits
-for fonts to load, never shrinks, clips or splits words, and preserves Yoruba tone
-marks and under-dots. Only one captions-active screen (the server-elected leader)
-measures and reports page breaks; previews and other screens display the server's
+for fonts to load, never shrinks, clips or splits words, caps the rendered lines to the
+height left by the current size, vertical position, bottom margin and title/reference
+line, and preserves Yoruba tone marks and under-dots. Only one captions-active screen
+(the server-elected leader) measures and reports page breaks; previews and other
+screens display the server's
 authoritative pages. On a layout change the old pages stay on screen until the new
 pages arrive, then the display stays on the page containing the first words that were
 previously visible. Advancing is manual only: when captions are on screen, Next/Prev

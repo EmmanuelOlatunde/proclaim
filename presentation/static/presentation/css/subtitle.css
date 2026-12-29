@@ -143,7 +143,7 @@ html.captions-mode .captions-layer { display: block; }
 .s-meta {
   font-size: calc(var(--s-size, 64px) * 0.42);
   line-height: 1.2;
-  font-weight: 700;
+  font-weight: var(--s-weight, 700);
   letter-spacing: 0.06em;
   text-transform: uppercase;
   margin-bottom: 6px;
@@ -157,7 +157,7 @@ html.captions-mode .captions-layer { display: block; }
 .s-text {
   font-family: var(--s-font, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif);
   font-size: var(--s-size, 64px);
-  font-weight: 700;
+  font-weight: var(--s-weight, 700);
   line-height: 1.25;
   letter-spacing: 0.005em;
   text-align: var(--s-align, center);

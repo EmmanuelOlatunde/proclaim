@@ -2365,7 +2365,7 @@
   var subPending = false;
   var subSendTimer = null;
   var SUB_DEFAULTS = {
-    font: "noto-sans", size: 64, align: "center", vAlign: "bottom",
+    font: "noto-sans", size: 64, bold: true, align: "center", vAlign: "bottom",
     widthPct: 90, marginX: 60, marginBottom: 60, maxLines: 2,
     textColor: "#ffffff",
     outline: { enabled: true, color: "#000000", width: 3 },
@@ -2388,7 +2388,7 @@
     ["size", "widthPct", "marginX", "marginBottom", "maxLines"].forEach(function (k) {
       if (typeof raw[k] === "number" && isFinite(raw[k])) out[k] = raw[k];
     });
-    ["showReference", "showTitle"].forEach(function (k) {
+    ["bold", "showReference", "showTitle"].forEach(function (k) {
       if (typeof raw[k] === "boolean") out[k] = raw[k];
     });
     if (raw.outline && typeof raw.outline === "object") {
@@ -2588,6 +2588,9 @@
           '<button type="button" class="cc-btn cc-sub-step" id="subSizePlus" aria-label="Larger text">+</button>' +
           '<span class="cc-size-pct" id="subSizeVal">' + st.size + "</span>" +
         "</div></div>" +
+      '<div class="cc-field"><label>Bold</label><div class="cc-size-seg" id="subBold">' +
+        segButtons("subbold", [["1", "On"], ["0", "Off"]], st.bold ? "1" : "0") +
+      "</div></div>" +
       '<div class="cc-field"><label>Horizontal alignment</label><div class="cc-size-seg" id="subAlign">' +
         segButtons("subalign", [["left", "Left"], ["center", "Center"], ["right", "Right"]], st.align) +
       "</div></div>" +
@@ -2597,6 +2600,10 @@
       subSlider("subWidth", "Width", 30, 100, 1, st.widthPct, "subWidthVal", st.widthPct + "%") +
       subSlider("subMarginX", "Side margin", 0, 480, 4, st.marginX, "subMarginXVal", st.marginX + " px") +
       subSlider("subMarginBottom", "Bottom margin", 0, 400, 4, st.marginBottom, "subMarginBottomVal", st.marginBottom + " px") +
+      '<div class="cc-field"><label>Edge-to-edge</label>' +
+        '<button type="button" class="cc-btn cc-btn--block cc-edge-btn" id="subEdge" aria-pressed="' +
+        (st.widthPct === 100 && st.marginX === 0 ? "true" : "false") + '">' +
+        "Edge-to-edge (100% width, 0 side margin)</button></div>" +
       subSlider("subMaxLines", "Max lines per caption", 1, 6, 1, st.maxLines, "subMaxLinesVal", st.maxLines) +
       subtitleColorRow("subTxt", "subTxtCustom", "Text colour", SUB_TEXT_SWATCHES, st.textColor) +
       '<div class="cc-field"><label>Text outline</label><div class="cc-size-seg" id="subOutline">' +
@@ -2665,12 +2672,18 @@
       subDraft.size = Math.min(160, (subDraft.size || 24) + 2);
       subEdited();
     };
+    wireSeg("subBold", "data-subbold", function (v) { subDraft.bold = v === "1"; });
     wireSeg("subAlign", "data-subalign", function (v) { subDraft.align = v; });
     wireSeg("subVAlign", "data-subvalign", function (v) { subDraft.vAlign = v; });
 
     el("subWidth").oninput = function () { subDraft.widthPct = parseInt(el("subWidth").value, 10); subEdited(); };
     el("subMarginX").oninput = function () { subDraft.marginX = parseInt(el("subMarginX").value, 10); subEdited(); };
     el("subMarginBottom").oninput = function () { subDraft.marginBottom = parseInt(el("subMarginBottom").value, 10); subEdited(); };
+    el("subEdge").onclick = function () {
+      subDraft.widthPct = 100;
+      subDraft.marginX = 0;
+      subEdited();
+    };
     el("subMaxLines").oninput = function () { subDraft.maxLines = parseInt(el("subMaxLines").value, 10); subEdited(); };
 
     wireColorRow("subTxt", "subTxtCustom", function (v) { subDraft.textColor = v; });
@@ -2745,8 +2758,15 @@
         b.classList.toggle("active", b.getAttribute(attr) === String(current));
       });
     }
+    paintSeg("subBold", "data-subbold", st.bold ? "1" : "0");
     paintSeg("subAlign", "data-subalign", st.align);
     paintSeg("subVAlign", "data-subvalign", st.vAlign);
+    var edge = el("subEdge");
+    if (edge) {
+      var edgeOn = st.widthPct === 100 && st.marginX === 0;
+      edge.classList.toggle("active", edgeOn);
+      edge.setAttribute("aria-pressed", edgeOn ? "true" : "false");
+    }
     paintSeg("subOutline", "data-suboutline", st.outline.enabled ? "1" : "0");
     paintSeg("subShadow", "data-subshadow", st.shadow.enabled ? "1" : "0");
     paintSeg("subShowRef", "data-subshowref", st.showReference ? "1" : "0");
@@ -2846,7 +2866,7 @@
     }
     metaEl.style.fontFamily = fam;
     metaEl.style.fontSize = (st.size * scale * 0.42) + "px";
-    metaEl.style.fontWeight = "700";
+    metaEl.style.fontWeight = st.bold ? "700" : "400";
     metaEl.style.lineHeight = "1.2";
     metaEl.style.letterSpacing = "0.06em";
     metaEl.style.textTransform = "uppercase";
@@ -2858,7 +2878,7 @@
     [textEl, probe].forEach(function (node) {
       node.style.fontFamily = fam;
       node.style.fontSize = fontSize + "px";
-      node.style.fontWeight = "700";
+      node.style.fontWeight = st.bold ? "700" : "400";
       node.style.lineHeight = "1.25";
       node.style.letterSpacing = "0.005em";
       node.style.whiteSpace = "pre";
@@ -2879,7 +2899,10 @@
     };
     var pages = [sample.text];
     if (window.SubtitlePaginate) {
-      pages = window.SubtitlePaginate.paginate(sample.text, { maxLines: st.maxLines, fitsLine: fitsLine });
+      var maxLines = typeof window.SubtitlePaginate.fitMaxLines === "function"
+        ? window.SubtitlePaginate.fitMaxLines(st, !!metaText, 1080)
+        : st.maxLines;
+      pages = window.SubtitlePaginate.paginate(sample.text, { maxLines: maxLines, fitsLine: fitsLine });
     }
     var idx = Math.max(0, Math.min((state && state.subtitlePage) || 0, pages.length - 1));
     // Hidden captions show nothing over the sample video, exactly like the

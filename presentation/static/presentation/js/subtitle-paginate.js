@@ -65,6 +65,31 @@
   }
 
   /**
+   * How many rendered lines actually fit inside the 1920x1080 reference
+   * stage at the current font size, vertical position and margins. Returns
+   * at least one line and never exceeds the operator's maxLines setting.
+   *
+   * @param {{size:number, maxLines:number, vAlign:string,
+   *          marginBottom:number, background:{mode:string}}} settings
+   * @param {boolean} hasMeta whether the title/reference line is shown
+   * @param {number} [refH=1080]
+   */
+  function fitMaxLines(settings, hasMeta, refH) {
+    settings = settings || {};
+    var maxLines = Math.max(1, parseInt(settings.maxLines, 10) || 1);
+    var size = Number(settings.size) > 0 ? Number(settings.size) : 64;
+    var lineH = size * 1.25;
+    var metaH = hasMeta ? (size * 0.42 * 1.2 + 6) : 0;
+    var bgMode = settings.background && settings.background.mode;
+    var padV = bgMode === "none" ? 0 : (bgMode === "bar" ? 24 : 20);
+    var height = Number(refH) > 0 ? Number(refH) : 1080;
+    var availH = height -
+      (settings.vAlign === "bottom" ? Math.max(0, Number(settings.marginBottom) || 0) : 0);
+    var fit = Math.floor((availH - metaH - padV + 0.5) / lineH);
+    return Math.max(1, Math.min(maxLines, fit));
+  }
+
+  /**
    * Paginate text into caption pages.
    *
    * @param {string} text
@@ -105,6 +130,7 @@
 
   return {
     paginate: paginate,
+    fitMaxLines: fitMaxLines,
     endsWithPunctuation: endsWithPunctuation
   };
 }));

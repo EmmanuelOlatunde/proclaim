@@ -161,6 +161,7 @@ DEFAULT_SUBTITLE = {
     "marginBottom": 60,
     "maxLines": 2,
     "textColor": "#ffffff",
+    "bold": True,
     "outline": {"enabled": True, "color": "#000000", "width": 3},
     "shadow": {"enabled": True},
     "showReference": True,
@@ -171,7 +172,10 @@ DEFAULT_SUBTITLE = {
 # Changing any of these changes how text wraps, so the caption leader
 # re-paginates. The old pages stay on screen until the new report arrives, then
 # the server lands on the page containing the first words that were visible.
-SUBTITLE_LAYOUT_KEYS = ("font", "size", "widthPct", "marginX", "maxLines")
+SUBTITLE_LAYOUT_KEYS = (
+    "font", "size", "bold", "widthPct", "marginX", "maxLines",
+    "marginBottom", "vAlign", "showReference", "showTitle",
+)
 # Background mode changes the box padding, which changes the usable text width.
 SUBTITLE_LAYOUT_EXTRA_KEYS = ("background.mode",)
 # Derived on every read, never persisted into Room.state.
@@ -445,6 +449,8 @@ def _merge_subtitle(out, src):
     h = _subtitle_hex(src.get("textColor"))
     if h:
         out["textColor"] = h
+    if isinstance(src.get("bold"), bool):
+        out["bold"] = src["bold"]
     for key in ("showReference", "showTitle"):
         if isinstance(src.get(key), bool):
             out[key] = src[key]

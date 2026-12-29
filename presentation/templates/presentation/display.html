@@ -1,6 +1,6 @@
 {% load versioned_static %}
 <!DOCTYPE html>
-<html lang="en" class="full-mode">
+<html lang="en" class="{% if display_initial_mode == 'captions' %}captions-mode{% else %}full-mode{% endif %}">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -17,7 +17,7 @@
      loading them never changes the Full display's opaque frame. -->
 <link rel="stylesheet" href="{% staticver 'presentation/css/subtitle.css' %}">
 </head>
-<body class="full-mode">
+<body class="{% if display_initial_mode == 'captions' %}captions-mode{% else %}full-mode{% endif %}">
 <!-- FULL layer: the original wall presentation, unchanged. -->
 <div id="display">
   <div class="d-stage" id="stage">
@@ -59,6 +59,7 @@ window.DISPLAY_BG = "{{ display_bg|default:'room' }}";
 // "" follows the phone's Full/Captions switch; "full" or "captions" pins
 // this browser so the phone switch cannot change it.
 window.DISPLAY_MODE_PIN = "{{ display_mode_pin|default:'' }}";
+window.DISPLAY_INITIAL_MODE = "{{ display_initial_mode|default:'full' }}";
 window.DISPLAY_ALIAS = {% if display_alias %}true{% else %}false{% endif %};
 window.ROOM_CODE = "{{ room_code }}";
 window.HOST = "{{ host }}";

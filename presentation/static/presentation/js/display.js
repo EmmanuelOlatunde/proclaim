@@ -24,6 +24,8 @@
   var ROOM_CODE = window.ROOM_CODE;
   var PIN = (window.DISPLAY_MODE_PIN || "").toLowerCase();
   if (PIN !== "full" && PIN !== "captions") PIN = "";
+  var INITIAL_MODE = (window.DISPLAY_INITIAL_MODE || "").toLowerCase();
+  if (INITIAL_MODE !== "full" && INITIAL_MODE !== "captions") INITIAL_MODE = "";
 
   // Stable per-tab client id so reconnect keeps the same leader identity.
   var clientId = (function () {
@@ -89,6 +91,7 @@
   var DEFAULT_CAPTION_SETTINGS = {
     font: "noto-sans",
     size: 64,
+    bold: true,
     align: "center",
     vAlign: "bottom",
     widthPct: 90,
@@ -127,7 +130,7 @@
       if (typeof raw[k] === "number" && isFinite(raw[k])) out[k] = raw[k];
     });
     if (typeof raw.textColor === "string") out.textColor = raw.textColor;
-    ["showReference", "showTitle"].forEach(function (k) {
+    ["bold", "showReference", "showTitle"].forEach(function (k) {
       if (typeof raw[k] === "boolean") out[k] = raw[k];
     });
     if (raw.outline && typeof raw.outline === "object") {
@@ -197,6 +200,7 @@
     var st = captionSettings;
     root.style.setProperty("--s-font", FONTS[st.font] || FONTS.default);
     root.style.setProperty("--s-size", st.size + "px");
+    root.style.setProperty("--s-weight", st.bold ? "700" : "400");
     root.style.setProperty("--s-align", st.align);
     root.style.setProperty("--s-margin-bottom", st.marginBottom + "px");
     root.style.setProperty("--s-color", st.textColor);
@@ -312,7 +316,8 @@
 
   function effectiveMode() {
     if (PIN) return PIN;
-    return (pres && pres.mode) || (state && state.displayMode) || "full";
+    return (pres && pres.mode) || (state && state.displayMode) ||
+      INITIAL_MODE || "full";
   }
 
   function applyMode(force) {
@@ -749,17 +754,21 @@
       typeof pres.text === "string" && pres.text.trim().length > 0);
   }
 
-  function updateCaptionMeta() {
-    var text = "";
-    if (captionsVisible()) {
-      var meta = pres.meta || {};
-      if (pres.slide.source === "scripture" && captionSettings.showReference) {
-        text = meta.reference || "";
-      } else if ((pres.slide.source === "song" || pres.slide.source === "announcement") &&
-                 captionSettings.showTitle) {
-        text = meta.title || "";
-      }
+  function captionMetaText() {
+    if (!captionsVisible()) return "";
+    var meta = pres.meta || {};
+    if (pres.slide.source === "scripture" && captionSettings.showReference) {
+      return meta.reference || "";
     }
+    if ((pres.slide.source === "song" || pres.slide.source === "announcement") &&
+        captionSettings.showTitle) {
+      return meta.title || "";
+    }
+    return "";
+  }
+
+  function updateCaptionMeta() {
+    var text = captionMetaText();
     if (text) {
       captionMeta.textContent = text;
       captionMeta.hidden = false;
@@ -871,7 +880,8 @@
   }
 
   function computeCaptionPages(text) {
-    if (!window.SubtitlePaginate || !probe) return [text];
+    var pager = window.SubtitlePaginate;
+    if (!pager || !probe) return [text];
     var st = captionSettings;
     var wrapW = captionWrapWidth(st);
     var padH = (st.background.mode === "none") ? 0 : 24;
@@ -880,8 +890,11 @@
       probe.textContent = line;
       return probe.getBoundingClientRect().width <= avail + 0.5;
     };
-    var pages = window.SubtitlePaginate.paginate(text, {
-      maxLines: st.maxLines,
+    var maxLines = typeof pager.fitMaxLines === "function"
+      ? pager.fitMaxLines(st, !!captionMetaText(), REF_H)
+      : st.maxLines;
+    var pages = pager.paginate(text, {
+      maxLines: maxLines,
       fitsLine: fitsLine
     });
     if (!pages.length) pages = [""];

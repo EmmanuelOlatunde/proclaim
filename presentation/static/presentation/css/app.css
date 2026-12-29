@@ -957,3 +957,6 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
   font-size: 20px; font-weight: 700; line-height: 1;
   flex-shrink: 0;
 }
+.cc-edge-btn.active {
+  background: var(--accent-dim); border-color: var(--accent); color: var(--accent);
+}
