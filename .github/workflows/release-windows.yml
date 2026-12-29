@@ -35,18 +35,24 @@ jobs:
       - name: Zip portable app
         shell: powershell
         run: |
-          Add-Type -AssemblyName System.IO.Compression.FileSystem
-          $source = (Resolve-Path "dist\Proclaim").Path
-          $dest = Join-Path (Get-Location) "Proclaim.zip"
-          [IO.Compression.ZipFile]::CreateFromDirectory($source, $dest, [IO.Compression.CompressionLevel]::Optimal, $true)
-          $zip = [IO.Compression.ZipFile]::OpenRead($dest)
-          try {
-            $names = $zip.Entries.FullName
-            if ($names -notcontains "Proclaim/Proclaim.exe") { throw "Proclaim/Proclaim.exe missing from zip" }
-            if ($names -notcontains "Proclaim/_internal/seed/db.sqlite3") { throw "seed database missing from zip" }
-          } finally {
-            $zip.Dispose()
-          }
+          @'
+          import os, zipfile
+
+          src = os.path.join("dist", "Proclaim")
+          with zipfile.ZipFile("Proclaim.zip", "w", zipfile.ZIP_DEFLATED, compresslevel=9) as z:
+              for root, dirs, files in os.walk(src):
+                  dirs.sort()
+                  files.sort()
+                  for name in files:
+                      path = os.path.join(root, name)
+                      z.write(path, path.replace("\\", "/"))
+
+          with zipfile.ZipFile("Proclaim.zip") as z:
+              names = set(z.namelist())
+          assert "Proclaim/Proclaim.exe" in names, "Proclaim.exe missing from zip"
+          assert "Proclaim/_internal/seed/db.sqlite3" in names, "seed database missing from zip"
+          print(f"Proclaim.zip OK: {len(names)} files")
+          '@ | python -
 
       - name: Upload asset and publish release
         shell: bash
