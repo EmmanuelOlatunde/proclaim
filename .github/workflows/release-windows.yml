@@ -35,9 +35,11 @@ jobs:
       - name: Zip portable app
         shell: powershell
         run: |
-          Compress-Archive -Path "dist\Proclaim" -DestinationPath "Proclaim.zip" -CompressionLevel Optimal
           Add-Type -AssemblyName System.IO.Compression.FileSystem
-          $zip = [IO.Compression.ZipFile]::OpenRead((Resolve-Path "Proclaim.zip"))
+          $source = (Resolve-Path "dist\Proclaim").Path
+          $dest = Join-Path (Get-Location) "Proclaim.zip"
+          [IO.Compression.ZipFile]::CreateFromDirectory($source, $dest, [IO.Compression.CompressionLevel]::Optimal, $true)
+          $zip = [IO.Compression.ZipFile]::OpenRead($dest)
           try {
             $names = $zip.Entries.FullName
             if ($names -notcontains "Proclaim/Proclaim.exe") { throw "Proclaim/Proclaim.exe missing from zip" }
