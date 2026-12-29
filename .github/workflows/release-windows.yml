@@ -1,0 +1,56 @@
+name: Build Windows release
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag to upload to
+        required: true
+        default: v2.1
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Build portable app
+        shell: cmd
+        run: build_windows.bat
+
+      - name: Verify package contents
+        shell: powershell
+        run: |
+          if (!(Test-Path "dist\Proclaim\Proclaim.exe")) { throw "Proclaim.exe missing" }
+          if (!(Test-Path "dist\Proclaim\_internal\presentation\static\presentation\js\subtitle-paginate.js")) { throw "captions assets missing" }
+          if (!(Test-Path "dist\Proclaim\_internal\seed\db.sqlite3")) { throw "seed database missing" }
+
+      - name: Zip portable app
+        shell: powershell
+        run: |
+          Compress-Archive -Path "dist\Proclaim" -DestinationPath "Proclaim.zip" -CompressionLevel Optimal
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $zip = [IO.Compression.ZipFile]::OpenRead((Resolve-Path "Proclaim.zip"))
+          try {
+            $names = $zip.Entries.FullName
+            if ($names -notcontains "Proclaim/Proclaim.exe") { throw "Proclaim/Proclaim.exe missing from zip" }
+            if ($names -notcontains "Proclaim/_internal/seed/db.sqlite3") { throw "seed database missing from zip" }
+          } finally {
+            $zip.Dispose()
+          }
+
+      - name: Upload asset and publish release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          gh release upload "$TAG" Proclaim.zip --clobber --repo "$GITHUB_REPOSITORY"
+          gh release edit "$TAG" --draft=false --latest --repo "$GITHUB_REPOSITORY"
